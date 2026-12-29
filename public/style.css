@@ -1,4 +1,4 @@
-/* Sentinela XP web v1.3.3 — mesma cara do app Android: fundo
+/* Sentinela XP web v1.3.4 — mesma cara do app Android: fundo
    azul-marinho escuro, laranja destaque, verde livre/online, azul
    no botão PTT, cartões arredondados, tipografia forte e limpa. */
 :root {
@@ -442,4 +442,15 @@ html[data-theme="light"] .secondaryActions button[aria-pressed="true"] { color: 
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+
+/* Listas limitadas: só as 3 últimas visíveis, resto com rolagem
+   interna da própria lista (página não fica infinita). */
+#messageList, #users, #callParticipants, .selectList {
+  max-height: calc(3 * 74px + 2 * 8px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
+  scrollbar-gutter: stable;
+  padding-right: 4px;
 }

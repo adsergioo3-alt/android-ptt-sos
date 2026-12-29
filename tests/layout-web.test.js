@@ -13,3 +13,8 @@ test("ações e PTT ficam em barra integrada, sem flutuar sobre a lista", () => 
   assert.match(css, /\.roomScroll\s*\{[^}]*overflow-y:\s*auto/s);
   assert.match(css, /\.bottomBar\s*\{[^}]*flex:\s*0 0 auto/s);
 });
+
+test("listas mostram 3 cartões e rolam por dentro", () => {
+  assert.match(css, /#messageList, #users, #callParticipants, \.selectList \{[^}]*max-height: calc\(3 \* 74px/s);
+  assert.match(css, /#messageList, #users, #callParticipants, \.selectList \{[^}]*overflow-y: auto/s);
+});

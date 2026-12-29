@@ -78,7 +78,7 @@ const audit = require("./audit");
 const VERSION = require("../package.json").version;
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, "..", "public");
-const STALE_MS = 20000; // sem heartbeat/eventos por 20s = saiu da sala
+const STALE_MS = 12000; // sem heartbeat/eventos por 12s = saiu da sala
 
 const sessions = new Map(); // token -> userId
 const pinAttempts = new Map(); // ip -> { count, until } (anti força-bruta)
@@ -863,7 +863,16 @@ function publicUser(id) {
     busy: userCall.has(id), audioReady: !!p.audioReady } : null;
 }
 function usersOnline() {
-  return [...presence.keys()].map(publicUser);
+  // Defesa: nunca listar a mesma identidade (papel + nome
+  // normalizado) duas vezes; vale a sessão vista mais recentemente.
+  const byIdentity = new Map();
+  for (const [id, p] of presence) {
+    const key = identityKey(p.role, normalizeName(p.name));
+    const prev = byIdentity.get(key);
+    if (!prev || p.lastSeen >= presence.get(prev).lastSeen)
+      byIdentity.set(key, id);
+  }
+  return [...byIdentity.values()].map(publicUser);
 }
 function pushStatus(userId) {
   const u = publicUser(userId);
@@ -1370,6 +1379,54 @@ function releaseCallFloor(call, userId) {
 const grantPrivateFloor = grantCallFloor;
 const releasePrivateFloor = releaseCallFloor;
 
+// Reconexão/reentrada com a mesma identidade (papel + nome
+// normalizado): a sessão nova SUBSTITUI a antiga na presença, nas
+// chamadas e no floor, sem duplicar na lista. Central e colaborador
+// com o mesmo nome são identidades diferentes (papel faz parte da
+// chave) e coexistem. O token antigo é invalidado e os canais
+// antigos (SSE/áudio) são fechados. Mensagens já são por identidade,
+// então a fila/recados seguem para a sessão nova automaticamente.
+function replaceSameIdentitySessions(newId) {
+  const me = presence.get(newId);
+  if (!me) return [];
+  const key = identityKey(me.role, normalizeName(me.name));
+  const replaced = [];
+  for (const [oldId, p] of [...presence]) {
+    if (oldId === newId) continue;
+    if (identityKey(p.role, normalizeName(p.name)) !== key) continue;
+    const call = currentCallOf(oldId);
+    if (call) {
+      // Migra a participação para a sessão nova (mesma pessoa).
+      const snapshot = participantSnapshot(newId);
+      const participants = new Map();
+      for (const [pid, u] of call.participants)
+        participants.set(pid === oldId ? newId : pid,
+          pid === oldId ? snapshot : u);
+      call.participants = participants;
+      call.everParticipants.set(newId, snapshot);
+      call.selectedParticipantIds = (call.selectedParticipantIds || [])
+        .map((id) => id === oldId ? newId : id);
+      if (call.startedBy?.id === oldId) call.startedBy = snapshot;
+      if (call.operatorId === oldId) call.operatorId = newId;
+      if (call.targetId === oldId) call.targetId = newId;
+      if (call.speaker === oldId) call.speaker = null; // floor não migra
+      userCall.delete(oldId);
+      userCall.set(newId, call.id);
+      recordParticipantChange(call, "added", newId, newId, "session-replaced");
+      persistCallLog(call);
+    }
+    if (speaker === oldId) speaker = null;
+    relay.userGone(oldId);
+    for (const res of p.sse) { try { res.end(); } catch {} }
+    presence.delete(oldId);
+    for (const [token, id] of sessions) if (id === oldId) sessions.delete(token);
+    replaced.push(oldId);
+    console.log(`[presença] ${me.name} (${me.role}) reconectou: ` +
+      `sessão antiga substituída, sem duplicar na sala`);
+  }
+  return replaced;
+}
+
 function removeUser(userId, reason = "left") {
   const p = presence.get(userId);
   if (!p) return;
@@ -1534,6 +1591,9 @@ const server = http.createServer(async (req, res) => {
     sessions.set(token, id);
     presence.set(id, { name: clean, role: userRole, lastSeen: Date.now(),
       sse: new Set(), audioReady: false });
+    // Mesma identidade já na sala (reconexão, app reaberto, outra
+    // aba): a sessão nova substitui a antiga — sem duplicar.
+    const replacedIds = replaceSameIdentitySessions(id);
     // v1.3.0: quem entra na sala NÃO entra automaticamente em grupo
     // existente (grupo é de participantes selecionados; vários
     // grupos podem coexistir). O campo `call` do join vem null e a
@@ -1543,7 +1603,12 @@ const server = http.createServer(async (req, res) => {
     // de voz pelo nome mesmo offline depois.
     if (!asOperator)
       store.upsertKnownName(clean, normalizeName(clean), new Date().toISOString());
+    for (const oldId of replacedIds)
+      pushEvent("user-left", { userId: oldId, reason: "replaced" }, { except: id });
     pushEvent("user-joined", { user }, { except: id });
+    const myCallAfterReplace = currentCallOf(id);
+    if (replacedIds.length && myCallAfterReplace)
+      pushCallEvent("call-updated", myCallAfterReplace);
     // Mensagens aguardando este usuário (geral não ouvida + privadas
     // para ele; vale também para a central): o cliente toca em
     // sequência automaticamente, sem interação (ver docs/API.md).

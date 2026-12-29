@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.3.3
+# API do Sentinela XP (v1) — servidor v1.3.4
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -47,7 +47,7 @@ O cliente descobre tudo em **`GET /config`** — e o **`POST /join`
 devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
 
 ```json
-{ "version": "1.3.3",
+{ "version": "1.3.4",
   "protocolVersion": 2,
   "minSupportedProtocolVersion": 1,
   "communicationMode": "message",
@@ -198,6 +198,15 @@ na sala **não** entra em grupo existente (grupo é de selecionados);
 Ocupado na presença traz `busy:true` (selo Ocupado, sem revelar
 participantes alheios); `call-waiting` é aviso discreto sem
 interromper áudio e `call-interrupted` é o aviso claro da central.
+
+**Presença sem duplicados (v1.3.4):** a identidade na sala é
+papel + nome normalizado (sem acento/caixa/espaços extras).
+Reentrar/reconectar com a mesma identidade **substitui** a sessão
+antiga na presença e nas chamadas (token antigo invalidado,
+`user-left` com `reason:"replaced"` + `user-joined` da sessão
+nova) — a pessoa nunca aparece duas vezes na lista. Central e
+colaborador com o mesmo nome coexistem, pois o papel faz parte da
+identidade. Sessão sem heartbeat/eventos por 12s sai da sala.
 
 Nos modos `live`/`hybrid`, some o fluxo geral ao vivo: abrir o
 WebSocket `/audio`, autenticar, `POST /ptt/start` com `granted:true`
@@ -649,7 +658,7 @@ Snapshot completo do modo/features/limites/orientações/negociação
 `OPERATOR_PASSWORD`; não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
-`{ "ok": true, "version": "1.3.3", "protocolVersion": 2,
+`{ "ok": true, "version": "1.3.4", "protocolVersion": 2,
 "communicationMode": "message", "callsEnabled": true }`
 
 ### GET /room — sala, quem está online e quem fala (sem token)

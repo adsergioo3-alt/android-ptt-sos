@@ -61,7 +61,22 @@ let me = null;            // { userId, name, role, token }
 let joinParams = null;    // só em memória, para reentrar se a sessão cair
 let micStream = null;     // microfone REAL: só existe transmitindo
 let audioCtx = null;
+
 const users = new Map();  // userId -> { id, name, role, status }
+// Defesa anti-duplicado: mesma identidade (papel + nome normalizado)
+// aparece uma vez só na lista; a sessão mais nova substitui a antiga.
+function identityKeyOf(u) {
+  const n = String(u?.name || "").normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "").trim().replace(/\s+/g, " ").toLowerCase();
+  return `${u?.role || "collaborator"}:${n}`;
+}
+function setUser(u) {
+  if (!u?.id) return;
+  const key = identityKeyOf(u);
+  for (const [id, other] of [...users])
+    if (id !== u.id && identityKeyOf(other) === key) users.delete(id);
+  users.set(u.id, u);
+}
 let speaker = null;       // quem transmite no canal geral
 let currentCall = null;   // chamada atual grupo/individual (resumo do servidor)
 let callSpeaker = null;   // quem transmite na chamada
@@ -1884,13 +1899,13 @@ function connectEvents() {
       if (ev.seq) lastSeq = ev.seq;
     }
     if (ev.type === "user-joined") {
-      users.set(ev.user.id, ev.user);
+      setUser(ev.user);
       logInfo(`Presença: ${ev.user.name} entrou na sala.`);
       renderUsers();
     }
     if (ev.type === "user-status") {
       const before = users.get(ev.user.id)?.status;
-      users.set(ev.user.id, ev.user);
+      setUser(ev.user);
       if (before !== ev.user.status)
         logInfo(`Presença: ${ev.user.name} agora está ${STATUS_LABEL[ev.user.status] || ev.user.status}.`);
       renderUsers();
@@ -2014,8 +2029,8 @@ function setupSession(joined) {
   if (joined.config) config = joined.config;
   me = { userId: joined.user.id, name: joined.user.name, role: joined.user.role, token: joined.token };
   users.clear();
-  users.set(me.userId, joined.user);
-  for (const p of joined.peers) users.set(p.id, p);
+  setUser(joined.user);
+  for (const p of joined.peers) setUser(p);
   speaker = joined.speaker;
   currentCall = null;
   callSpeaker = null;
