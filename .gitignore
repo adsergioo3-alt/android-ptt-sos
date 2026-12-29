@@ -1,0 +1,8 @@
+node_modules/
+.env
+data/state.json
+data/audit.jsonl
+data/recordings/
+data/messages/*
+!data/messages/.gitkeep
+*.png

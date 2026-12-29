@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sentinela PTT — Sala Geral</title>
+  <script>try { document.documentElement.dataset.theme = localStorage.getItem("sentinela-theme") || "dark"; } catch { document.documentElement.dataset.theme = "dark"; }</script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="appShell">
+    <header class="appHeader">
+      <div class="brandMark" aria-hidden="true">📻</div>
+      <div class="brandText">
+        <h1>Sentinela PTT <span id="versionBadge" class="versionBadge" title="Versão do Sentinela PTT">v…</span></h1>
+        <p id="room">Sala Geral</p>
+      </div>
+      <div class="headerTools">
+        <span class="livePill" id="modePill"><span></span><span id="modePillText">Ao vivo</span></span>
+        <button id="themeBtn" class="headerIconBtn" type="button" aria-label="Usar tema claro" title="Usar tema claro">☀️</button>
+        <button id="logsBtn" class="headerIconBtn" type="button" aria-label="Abrir diagnóstico" title="Diagnóstico">⋯</button>
+      </div>
+    </header>
+
+    <section id="joinBox">
+      <input id="name" type="text" placeholder="Seu nome" maxlength="30">
+      <div class="roleRow" role="radiogroup" aria-label="Tipo de entrada">
+        <label><input type="radio" name="role" value="collaborator" checked> Colaborador</label>
+        <label id="operatorLabel"><input type="radio" name="role" value="operator"> Central (operador)</label>
+      </div>
+      <input id="pin" type="password" inputmode="numeric" placeholder="PIN da sala" maxlength="12" hidden>
+      <input id="operatorPassword" type="password" placeholder="Senha do operador" maxlength="64" hidden>
+      <p id="operatorNote" class="hint" hidden>Central indisponível neste servidor
+        (OPERATOR_PASSWORD não definida).</p>
+      <button id="joinBtn">Entrar na sala</button>
+    </section>
+
+    <section id="radioBox" hidden>
+      <div class="statusCard">
+        <p id="status">Conectando…</p>
+        <p id="speakerBanner" class="speakerBanner" aria-live="polite">🎧 Canal livre — ninguém transmitindo.</p>
+      </div>
+      <div id="privateBox" hidden>
+        <p id="privateText"></p>
+        <button id="endCallBtn">Encerrar chamada privada</button>
+      </div>
+      <div id="voiceBox" hidden>
+        <p id="voiceText"></p>
+        <button id="playVoiceBtn" hidden>▶️ Ouvir mensagens</button>
+      </div>
+      <section id="messagePanel" hidden>
+        <div class="sectionHead">
+          <h2>Mensagens de voz</h2>
+          <span class="sectionNote" id="messageModeNote">um toque grava · outro envia</span>
+        </div>
+        <div class="destRow" role="radiogroup" aria-label="Destino da mensagem">
+          <label><input type="radio" name="messageDest" value="general" checked> 📢 Geral</label>
+          <label><input type="radio" name="messageDest" value="private"> <span id="destPrivateLabel">🔒 Central</span></label>
+        </div>
+        <input id="messageTo" type="text" placeholder="Nome do colaborador" maxlength="30" list="knownNames" hidden>
+        <div class="row" id="messageRecordRow" hidden>
+          <button id="messageRecordBtn" type="button">⏺️ Gravar mensagem</button>
+        </div>
+        <p id="messageRecordStatus" class="hint"></p>
+        <ul id="messageList"></ul>
+      </section>
+      <section id="operatorBox" hidden>
+        <h2>Mensagem de voz</h2>
+        <input id="voiceTo" type="text" placeholder="Nome do colaborador" maxlength="30" list="knownNames">
+        <datalist id="knownNames"></datalist>
+        <div class="row">
+          <button id="recordBtn">⏺️ Gravar</button>
+          <button id="cancelRecordBtn" hidden>Cancelar</button>
+        </div>
+        <p id="recordStatus" class="hint"></p>
+        <details class="operatorHistory">
+          <summary>Mensagens enviadas e auditoria</summary>
+          <ul id="sentMessages"></ul>
+          <div class="row">
+            <button id="auditBtn" type="button">🧾 Auditoria de transmissões</button>
+          </div>
+        </details>
+      </section>
+      <section class="usersCard" aria-labelledby="usersTitle">
+        <div class="sectionHead">
+          <h2 id="usersTitle">Na sala</h2>
+          <span class="sectionNote">presença em tempo real</span>
+        </div>
+        <ul id="users"></ul>
+      </section>
+      <section class="pttDock" aria-label="Controle de transmissão">
+        <button id="pttBtn" type="button" disabled aria-pressed="false">
+          <span class="pttIcon" aria-hidden="true">🎙️</span>
+          <span id="pttLabel">Toque para falar</span>
+          <span id="pttSub">um toque liga · outro desliga</span>
+        </button>
+        <button id="cancelMessageBtn" type="button" hidden>Cancelar gravação</button>
+        <p class="hint" id="pttHint">Toque para falar · toque novamente para parar</p>
+      </section>
+    </section>
+    <footer id="versionFooter" class="hint">Sentinela PTT</footer>
+  </main>
+
+  <!-- Diagnóstico: botão sempre visível + modal de logs da sessão -->
+  <div id="logsOverlay" hidden>
+    <div id="logsModal" role="dialog" aria-modal="true" aria-labelledby="logsTitle">
+      <div class="logsHead">
+        <h2 id="logsTitle">📋 Logs da sessão</h2>
+        <button id="logsCloseBtn" type="button" title="Fechar (Esc)" aria-label="Fechar logs">✕</button>
+      </div>
+      <p class="logsHint">Diagnóstico local desta página (últimas 300 entradas).
+        Sem PIN, senha ou token. Copie e envie para análise se algo falhar.</p>
+      <div class="logsTools">
+        <button id="logsCopyBtn" type="button">📋 Copiar</button>
+        <button id="logsDownloadBtn" type="button">⬇️ Baixar .txt</button>
+        <button id="logsClearBtn" type="button">🗑️ Limpar</button>
+        <label class="logsAuto"><input id="logsAutoScroll" type="checkbox" checked> Rolagem automática</label>
+      </div>
+      <pre id="logsView" tabindex="0"></pre>
+    </div>
+  </div>
+  <!-- Auditoria (só central): transmissões recentes + exportação -->
+  <div id="auditOverlay" hidden>
+    <div id="auditModal" role="dialog" aria-modal="true" aria-labelledby="auditTitle">
+      <div class="logsHead">
+        <h2 id="auditTitle">🧾 Auditoria de transmissões</h2>
+        <button id="auditCloseBtn" type="button" title="Fechar (Esc)" aria-label="Fechar auditoria">✕</button>
+      </div>
+      <p class="logsHint" id="auditNote">Quem falou, quando, para quem e por quanto tempo.</p>
+      <div class="logsTools">
+        <button id="auditRefreshBtn" type="button">🔄 Atualizar</button>
+        <button id="auditCsvBtn" type="button">⬇️ Exportar CSV</button>
+      </div>
+      <ul id="auditList"></ul>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

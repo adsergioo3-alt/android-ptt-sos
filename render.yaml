@@ -1,0 +1,40 @@
+# Blueprint do Render: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: sentinela-xp
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Modo de comunicação (v1.0.0): message = mensagens de voz
+      # gravadas (geral + privado) e voz ao vivo desativada;
+      # live = só ao vivo; hybrid = os dois. Trocar aqui e redeployar
+      # reativa o ao vivo sem mexer nos clientes/APK.
+      - key: SENTINELA_MODE
+        value: "message"
+      # Voz pelo servidor via WebSocket (WSS no HTTPS do Render),
+      # usada nos modos live/hybrid. Sem STUN/TURN desde a v1.6.0.
+      # PIN de entrada na sala (defina no painel do Render)
+      - key: ROOM_PIN
+        sync: false
+      # Senha da central (operador). Sem ela, ninguém entra como operador.
+      - key: OPERATOR_PASSWORD
+        sync: false
+      # Mensagem de voz (valores padrão; ajuste se quiser)
+      - key: VOICE_MESSAGE_MAX_BYTES
+        value: "2097152"
+      - key: VOICE_MESSAGE_TTL_MS
+        value: "86400000"
+      # Retenção dos metadados/histórico após expirar (padrão 7 dias)
+      # - key: VOICE_MESSAGE_RETENTION_MS
+      #   value: "604800000"
+      # Gravação das transmissões: DESLIGADA por padrão. Só ligue
+      # (RECORD_AUDIO=1) após ler o aviso legal no README.
+      # - key: RECORD_AUDIO
+      #   value: "1"
+      # - key: RECORDING_RETENTION_DAYS
+      #   value: "7"
