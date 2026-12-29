@@ -1,4 +1,4 @@
-// Cliente de referência Sentinela XP v1.1.0: modo dirigido pelo
+// Cliente de referência Sentinela XP v1.2.0: modo dirigido pelo
 // servidor (GET /config + snapshot do /join). No modo "message"
 // (padrão) o botão principal grava mensagem de voz por toque
 // alternado (geral ou privado central<->colaborador), as mensagens
@@ -10,6 +10,13 @@
 // 16 kHz (16-bit, mono, frames de 20 ms). O servidor valida o floor
 // e decide quem ouve (geral ou par do privado) — o cliente só envia
 // áudio enquanto transmite e toca o que recebe, automaticamente.
+//
+// Mensagem atrasada x recado (v1.2.0): normal velha não toca sozinha
+// (o servidor já filtra a fila; aqui só mostramos o resumo discreto
+// de expiradas e a marca na lista, ouvível manualmente). A central
+// arma "Recado" por pessoa (participante ou conhecido/offline): o
+// próximo envio vai como recado ao entrar, com destaque p/ quem
+// recebe ("Recado da Central") e autoplay mesmo dias depois.
 //
 // Chamadas em grupo e individual (v1.1.0, qualquer modo, inclusive
 // message sem central) + chamada privada antiga da central:
@@ -53,6 +60,7 @@ let privateCall = null;   // alias legado: = currentCall quando individual legad
 let privateSpeaker = null;
 let config = {};
 let messageRecording = false; // gravando mensagem (botão principal no modo message)
+let recadoTarget = null;      // { name } — próximo envio da central é recado ao entrar
 let lastSeq = 0;          // último evento SSE aplicado (dedupe do replay)
 let eventsSource = null;
 
@@ -268,12 +276,21 @@ function renderUsers() {
       voiceBtn.textContent = "🎙️ Msg";
       voiceBtn.title = "Mensagem de voz para " + u.name;
       voiceBtn.onclick = () => {
+        clearRecadoMode();
         $("voiceTo").value = u.name;
         $("messageTo").value = u.name;
         selectMessageDestination("private");
         toggleRecording();
       };
       li.appendChild(voiceBtn);
+      // Recado ao entrar: arma o próximo envio (não grava na hora);
+      // indicação visual + cancelar ficam no recadoModeBox.
+      const recadoBtn = document.createElement("button");
+      recadoBtn.className = "recadoBtn";
+      recadoBtn.textContent = "📌 Recado";
+      recadoBtn.title = "Deixar recado que toca quando " + u.name + " entrar";
+      recadoBtn.onclick = () => armRecado(u.name);
+      li.appendChild(recadoBtn);
     }
     ul.appendChild(li);
   }
@@ -636,6 +653,7 @@ function stopMicStream(stream, reason) {
 
 function destinationLabel() {
   const dest = selectedMessageDestination();
+  if (dest.recado) return `recado p/ ${dest.label} (toca ao entrar)`;
   return dest.scope === "general" ? "Geral" : dest.label;
 }
 // Botão principal no modo message: gravar por toque alternado.
@@ -924,13 +942,68 @@ const voiceSeen = new Set();
 let voicePlaying = false;
 
 function messageScopeLabel(m) {
+  if (m.recado || m.kind === "recado") return "📌 recado da central";
   if (m.scope === "general") return "📢 geral";
   return m.recipientRole === "operator" ? "🔒 privado p/ central" : "🔒 privado";
+}
+// ----- recado ao entrar (central) + resumo de expiradas -----
+// Armar: o PRÓXIMO envio p/ essa pessoa vai com recado=1. Indicação
+// visual fica até enviar ou cancelar o modo (botão no recadoModeBox,
+// trocar p/ Geral ou clicar em Msg de alguém também desarma).
+function armRecado(name) {
+  if (me?.role !== "operator" || !name) return;
+  recadoTarget = { name };
+  $("voiceTo").value = name;
+  $("messageTo").value = name;
+  selectMessageDestination("private");
+  updateRecadoUi();
+  setRecordStatus(`📌 Recado armado para ${name}: grave e envie; ` +
+    "toca sozinho quando a pessoa entrar, mesmo dias depois.");
+  logInfo(`Recado ao entrar armado para ${name} (próximo envio).`);
+}
+function clearRecadoMode() {
+  if (!recadoTarget) return;
+  recadoTarget = null;
+  updateRecadoUi();
+}
+function updateRecadoUi() {
+  $("recadoModeBox").hidden = !recadoTarget;
+  if (recadoTarget) $("recadoModeName").textContent = recadoTarget.name;
+  if (messageMode() && me) updateMessageButton();
+}
+$("recadoModeCancelBtn").onclick = () => {
+  logInfo("Modo recado cancelado; próximo envio é mensagem normal.");
+  clearRecadoMode();
+  setRecordStatus("Recado cancelado. Próximo envio é mensagem normal.");
+};
+// Resumo discreto: normais que expiraram p/ autoplay sem ouvir.
+// Não tocam sozinhas; dá p/ ouvir manualmente na lista de recentes.
+function showExpiredSummary(summary) {
+  const el = $("expiredSummary");
+  if (!summary || !summary.count) { el.hidden = true; return; }
+  const senders = (summary.senders || [])
+    .map((s) => s.count > 1 ? `${s.name} (${s.count})` : s.name).join(", ");
+  const fmt = (iso) => iso ? new Date(iso).toLocaleString("pt-BR",
+    { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+  const period = summary.from && summary.to && summary.from !== summary.to
+    ? `, de ${fmt(summary.from)} a ${fmt(summary.to)}`
+    : summary.from ? `, de ${fmt(summary.from)}` : "";
+  el.textContent = `⌛ ${summary.count} mensagem(ns) expirada(s) sem ouvir` +
+    (senders ? ` (de ${senders}${period})` : "") +
+    " — não tocam sozinhas; ouça na lista abaixo se quiser.";
+  el.hidden = false;
 }
 function enqueueVoiceMessages(messages) {
   for (const m of messages || []) {
     if (voiceSeen.has(m.id)) continue;
     voiceSeen.add(m.id);
+    // Fila velha já vem filtrada do servidor; defesa extra: normal
+    // expirada p/ autoplay nunca toca sozinha (recado sempre toca).
+    if (m.autoplayEligible === false) {
+      logInfo(`Mensagem ${messageScopeLabel(m)} de ${m.sender?.name || "?"} ` +
+        "expirada p/ autoplay; não toca sozinha (ouça na lista).");
+      continue;
+    }
     voiceQueue.push(m);
     logInfo(`Mensagem de voz ${messageScopeLabel(m)} de ${m.sender?.name || "?"} na fila para ouvir.`);
   }
@@ -943,8 +1016,9 @@ async function playVoiceQueue() {
   const message = voiceQueue[0];
   $("voiceBox").hidden = false;
   $("playVoiceBtn").hidden = true;
-  $("voiceText").textContent =
-    `🔔 Mensagem ${messageScopeLabel(message)} de ${message.sender.name} — ouvindo automaticamente…`;
+  $("voiceText").textContent = (message.recado || message.kind === "recado")
+    ? "📌 Recado da Central — ouvindo automaticamente…"
+    : `🔔 Mensagem ${messageScopeLabel(message)} de ${message.sender.name} — ouvindo automaticamente…`;
   beep();
   try {
     const r = await fetch(`/api/v1/messages/${message.id}/audio`, {
@@ -1022,27 +1096,43 @@ async function replayMessage(m) {
 // (o servidor filtra). Cancelar aparece enquanto ninguém ouviu.
 async function refreshMessageList() {
   if (!me || communicationMode() === "live") return;
-  const { messages } = await get("/api/v1/messages?limit=30");
+  const { messages, expiredSummary } = await get("/api/v1/messages?limit=30");
+  if (expiredSummary) showExpiredSummary(expiredSummary);
   const ul = $("messageList");
   ul.innerHTML = "";
   for (const m of messages || []) {
     const li = document.createElement("li");
+    const isRecado = m.recado || m.kind === "recado";
+    if (isRecado) li.classList.add("recado");
+    if (m.myStatus === "expirada" || m.expiredForMe) li.classList.add("expired");
     if (m.direction === "received" && !m.playedByMe &&
-        m.status !== "cancelled" && m.status !== "expired")
-      li.className = "unplayed";
+        m.status !== "cancelled" && m.status !== "expired" &&
+        m.myStatus !== "expirada")
+      li.classList.add("unplayed");
     const when = new Date(m.createdAt).toLocaleTimeString("pt-BR",
       { hour: "2-digit", minute: "2-digit" });
     const dest = m.scope === "general" ? "geral"
       : m.recipientRole === "operator" ? "central" : (m.recipient || "?");
     const heard = (m.receipts || []).filter((r) => r.playedAt).map((r) => r.name);
-    const status = m.status === "cancelled" ? "🚫 cancelada"
+    const status = m.status === "cancelled" || m.myStatus === "cancelada"
+      ? "🚫 cancelada"
+      : m.myStatus === "expirada" || m.expiredForMe
+        ? (m.audioAvailable
+          ? "⌛ expirada — não tocou sozinha; ouça manualmente"
+          : "⌛ expirada")
       : m.status === "expired" ? "⌛ expirada"
       : heard.length ? `✅ ouvida por ${heard.join(", ")}`
+      : isRecado ? "📌 recado aguardando ouvir (toca ao entrar)"
       : m.receiptsSummary?.delivered ? "📥 entregue, aguardando ouvir"
       : "⏳ aguardando ouvir";
     const text = document.createElement("span");
+    const who = isRecado
+      ? (m.direction === "received" ? "📌 Recado da Central"
+        : m.mine ? `📌 Recado para ${dest}`
+        : `📌 Recado ${m.sender?.name || "?"} → ${dest}`)
+      : `${m.scope === "general" ? "📢" : "🔒"} ${m.sender?.name || "?"} → ${dest}`;
     text.textContent =
-      `${m.scope === "general" ? "📢" : "🔒"} ${m.sender?.name || "?"} → ${dest} · ${when}` +
+      `${who} · ${when}` +
       (m.durationSec ? ` · ${Math.round(m.durationSec)}s` : "") +
       ` · ${status}` + (m.playedByMe ? " · você ouviu" : "");
     li.appendChild(text);
@@ -1087,7 +1177,8 @@ function selectedMessageDestination() {
   if (value === "general") return { scope: "general", to: null, label: "Geral" };
   if (me?.role === "operator") {
     const to = ($("messageTo").value || $("voiceTo").value || "").trim();
-    return { scope: "private", to, label: to || "colaborador" };
+    return { scope: "private", to, label: to || "colaborador",
+      recado: !!recadoTarget };
   }
   return { scope: "private", to: "operator", label: "Central" };
 }
@@ -1105,9 +1196,23 @@ function updateDestinationUi() {
 }
 document.querySelectorAll('input[name="messageDest"]').forEach((r) =>
   r.addEventListener("change", () => {
+    // Recado é só privado p/ colaborador: ir p/ Geral desarma o modo.
+    if (r.value === "general" && r.checked && recadoTarget) {
+      logInfo("Destino geral: modo recado desarmado.");
+      clearRecadoMode();
+    }
     updateDestinationUi();
     logInfo(`Destino da mensagem: ${destinationLabel()}.`);
   }));
+// Editar o nome com o recado armado muda o alvo do recado.
+for (const id of ["messageTo", "voiceTo"])
+  $(id).addEventListener("input", () => {
+    if (!recadoTarget) return;
+    recadoTarget = { name: $(id).value.trim() };
+    $("messageTo").value = recadoTarget.name;
+    $("voiceTo").value = recadoTarget.name;
+    updateRecadoUi();
+  });
 
 function setRecordStatus(text) {
   $("recordStatus").textContent = text;
@@ -1136,7 +1241,8 @@ async function toggleRecording() {
   if (recorder?.state === "recording") return recorder.stop(); // para e envia
   if (recordStarting) return; // clique duplo enquanto captura o mic
   const dest = communicationMode() === "live"
-    ? { scope: "private", to: $("voiceTo").value.trim(), label: $("voiceTo").value.trim() }
+    ? { scope: "private", to: $("voiceTo").value.trim(),
+        label: $("voiceTo").value.trim(), recado: !!recadoTarget }
     : selectedMessageDestination();
   if (dest.scope === "private" && !dest.to)
     return alert("Informe o nome do colaborador (pode estar offline).");
@@ -1172,10 +1278,12 @@ async function toggleRecording() {
       return;
     }
     const blob = new Blob(recordChunks, { type: recorder.mimeType || "audio/webm" });
-    setRecordStatus(`Enviando para ${dest.label}…`);
+    setRecordStatus(dest.recado
+      ? `Enviando recado para ${dest.label}…` : `Enviando para ${dest.label}…`);
     const query = dest.scope === "general"
       ? `scope=general&durationSec=${durationSec.toFixed(1)}`
-      : `to=${encodeURIComponent(dest.to)}&durationSec=${durationSec.toFixed(1)}`;
+      : `to=${encodeURIComponent(dest.to)}&durationSec=${durationSec.toFixed(1)}` +
+        (dest.recado ? "&recado=1" : "");
     const r = await fetch(`/api/v1/messages?${query}`, {
       method: "POST",
       headers: { "Content-Type": blob.type, Authorization: "Bearer " + me.token,
@@ -1189,9 +1297,13 @@ async function toggleRecording() {
       setRecordStatus("❌ " + (data.error?.message || "falha ao enviar"));
       return;
     }
-    logInfo(`Mensagem de voz enviada para ${dest.label} ` +
-      `(${dest.scope}, ${Math.round(durationSec)}s, ${Math.round(blob.size / 1024)} KB).`);
-    setRecordStatus(`✅ Mensagem enviada para ${dest.label}. Status: aguardando ouvir.`);
+    logInfo(`${dest.recado ? "Recado ao entrar enviado" : "Mensagem de voz enviada"} ` +
+      `para ${dest.label} (${dest.scope}, ${Math.round(durationSec)}s, ` +
+      `${Math.round(blob.size / 1024)} KB).`);
+    setRecordStatus(dest.recado
+      ? `✅ Recado deixado para ${dest.label}: toca sozinho quando entrar.`
+      : `✅ Mensagem enviada para ${dest.label}. Status: aguardando ouvir.`);
+    if (dest.recado) clearRecadoMode(); // recado é só o próximo envio
     refreshMessageList();
     refreshSentMessages();
     refreshKnownNames();
@@ -1232,7 +1344,7 @@ async function refreshSentMessages() {
     const li = document.createElement("li");
     const when = new Date(m.createdAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
     const text = document.createElement("span");
-    text.textContent = `${m.scope === "general" ? "geral" : m.recipientRole === "operator" ? "central" : m.recipient} · ${when} · ${MESSAGE_STATUS_LABEL[m.status] || m.status}`;
+    text.textContent = `${(m.recado || m.kind === "recado") ? "📌 recado p/ " + (m.recipient || "?") : m.scope === "general" ? "geral" : m.recipientRole === "operator" ? "central" : m.recipient} · ${when} · ${MESSAGE_STATUS_LABEL[m.status] || m.status}`;
     li.appendChild(text);
     if (!m.receiptsSummary?.played && m.status !== "cancelled" && m.status !== "expired") {
       const btn = document.createElement("button");
@@ -1249,6 +1361,25 @@ async function refreshKnownNames() {
   const { names } = await get("/api/v1/known-names");
   $("knownNames").innerHTML = (names || [])
     .map((n) => `<option value="${n.name.replace(/"/g, "&quot;")}">`).join("");
+  // Lista de conhecidos com botão Recado por pessoa (vale p/ offline:
+  // o recado espera e toca quando a pessoa entrar).
+  const ul = $("knownNamesList");
+  ul.innerHTML = "";
+  for (const n of names || []) {
+    const li = document.createElement("li");
+    const text = document.createElement("span");
+    text.textContent = `${n.online ? "🟢" : "⚪"} ${n.name}` +
+      (n.online ? " (na sala)" : " (offline)");
+    const btn = document.createElement("button");
+    btn.className = "recadoBtn";
+    btn.textContent = "📌 Recado";
+    btn.title = "Deixar recado que toca quando " + n.name + " entrar";
+    btn.onclick = () => armRecado(n.name);
+    li.append(text, btn);
+    ul.appendChild(li);
+  }
+  if (!ul.children.length)
+    ul.innerHTML = "<li>Nenhum nome conhecido ainda.</li>";
 }
 
 // ----- auditoria de transmissões (só central) -----
@@ -1470,7 +1601,10 @@ function connectEvents() {
       enqueueVoiceMessages([ev.message]);
       refreshMessageList();
     }
-    if (ev.type === "voice-messages-pending") enqueueVoiceMessages(ev.messages);
+    if (ev.type === "voice-messages-pending") {
+      if (ev.expiredSummary) showExpiredSummary(ev.expiredSummary);
+      enqueueVoiceMessages(ev.messages);
+    }
     if (ev.type === "voice-message-cancelled") {
       logInfo("Mensagem de voz cancelada pelo remetente/central; fora da fila.");
       const i = voiceQueue.findIndex((m) => m.id === ev.message?.id);
@@ -1491,6 +1625,7 @@ function connectEvents() {
         renderCallPanel();
       } else if (!ev.call && currentCall)
         hideCall("ended");
+      if (ev.expiredSummary) showExpiredSummary(ev.expiredSummary);
       enqueueVoiceMessages(ev.pendingMessages);
       refreshMessageList();
     }
@@ -1547,6 +1682,7 @@ function setupSession(joined) {
     refreshSentMessages();
     refreshKnownNames();
   }
+  showExpiredSummary(joined.expiredSummary); // resumo discreto, sem tocar fila velha
   enqueueVoiceMessages(joined.pendingMessages); // ouve ao entrar, sem tocar
   refreshMessageList();
 }

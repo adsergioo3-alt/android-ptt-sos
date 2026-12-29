@@ -1,11 +1,13 @@
-# API do Sentinela XP (v1) — servidor v1.1.0
+# API do Sentinela XP (v1) — servidor v1.2.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
 Qualquer plataforma (web, Android, iOS, desktop, outro servidor) cria um
 cliente de rádio usando só estas APIs. O servidor cuida de: entrada na
 sala, presença/status, **mensagens de voz gravadas** (geral e privado
-central↔colaborador, online ou offline, com receipts por destinatário),
+central↔colaborador, online ou offline, com receipts por destinatário;
+mensagem normal atrasada não toca sozinha — vira resumo de expiradas —
+e a central pode deixar **recado ao entrar** que toca mesmo dias depois),
 **chamadas em grupo e individual** (em qualquer modo, inclusive sem
 central) e do **relay da voz ao vivo** num WebSocket
 (`GET /api/v1/audio`) com PCM cru — sem WebRTC e sem TURN. Cada
@@ -42,7 +44,7 @@ O cliente descobre tudo em **`GET /config`** — e o **`POST /join`
 devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
 
 ```json
-{ "version": "1.1.0",
+{ "version": "1.2.0",
   "protocolVersion": 2,
   "minSupportedProtocolVersion": 1,
   "communicationMode": "message",
@@ -50,9 +52,11 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
     "privateMessages": true, "messageReceipts": true,
     "messageReplay": true, "offlineQueue": true,
     "liveAudio": true, "groupCall": true, "privateCall": true,
-    "individualCall": true, "privateCalls": true, "audit": true },
+    "individualCall": true, "privateCalls": true, "audit": true,
+    "recadoAoEntrar": true, "expiredSummary": true },
   "capabilities": { "voiceMessageMaxBytes": 2097152,
-    "voiceMessageTtlMs": 86400000, "voiceMessageRetentionMs": 604800000,
+    "voiceMessageTtlMs": 86400000, "voiceMessageAutoplayTtlMs": 7200000,
+    "voiceMessageRetentionMs": 604800000,
     "voiceMessageMaxDurationSec": 60,
     "voiceMessageMimeTypes": ["audio/webm", "..."],
     "privateCallTimeoutMs": 300000, "callTimeoutMs": 300000 },
@@ -61,6 +65,8 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
     "beepBeforeMessage": true, "maxDurationSec": 60,
     "destinations": { "collaborator": ["general", "operator"],
                       "operator": ["general", "collaborator"] },
+    "messages": { "autoplayTtlMs": 7200000, "expiredSummary": true,
+                  "recadoAoEntrar": true, "recadoAutoplay": true },
     "calls": { "group": true, "individual": true,
                "autoJoinListen": true, "toggleTalk": true } },
   "negotiation": { "clientProtocolVersion": 2, "compatible": true,
@@ -73,7 +79,7 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
   "operatorAvailable": true, "privateCallTimeoutMs": 300000,
   "callsEnabled": true,
   "voiceMessage": { "maxBytes": 2097152, "ttlMs": 86400000,
-    "retentionMs": 604800000, "maxDurationSec": 60,
+    "autoplayTtlMs": 7200000, "retentionMs": 604800000, "maxDurationSec": 60,
     "mimeTypes": ["audio/webm", "..."], "scopes": ["general", "private"],
     "receipts": true, "replay": true } }
 ```
@@ -140,7 +146,11 @@ Para mudar o backend sem refazer os clientes:
 3. Escuta eventos (`GET /events` SSE ou `GET /events/poll`).
 4. Mensagens aguardando vêm em `pendingMessages` no `/join` (e no
    evento `connected`); novas chegam por `voice-message-pending`.
-   Para cada uma, em sequência: **bipe, baixar
+   A fila já vem filtrada: normal velha (passada da validade de
+   autoplay) **não** está nela — vem resumida em `expiredSummary`
+   (mostre discreto, sem tocar); **recado da central** (`kind:"recado"`)
+   está na fila mesmo antigo, destaque "Recado da Central".
+   Para cada uma da fila, em sequência: **bipe, baixar
    `GET /messages/{id}/audio`, tocar automaticamente, confirmar
    `POST /messages/{id}/played` ao terminar**. Sem interação.
 5. Gravar: um toque começa (indicador + tempo, microfone só agora),
@@ -175,7 +185,9 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
 2. Acompanha presença/status (`GET /presence` + eventos `user-status`).
 3. Grava mensagem para o **geral** (`?scope=general`) ou **privado
    para um colaborador pelo nome** (`?to=<nome>`, online ou offline;
-   nomes conhecidos em `GET /known-names`).
+   nomes conhecidos em `GET /known-names`). Para deixar recado que
+   toca quando a pessoa entrar (mesmo dias depois):
+   `?to=<nome>&recado=1`.
 4. Recebe mensagens gerais e privadas dos colaboradores do mesmo
    jeito (fila no join + evento; toca automaticamente).
 5. Acompanha receipts em `GET /messages` (todas, com filtros) e nos
@@ -220,7 +232,54 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
   ouviu); `cancelled`/`expired` são terminais. `deliveredAt`/
   `playedAt` do topo = primeira vez de qualquer um. Nas listas, cada
   item traz também `direction` (`sent`/`received`), `mine`,
-  `deliveredByMe`, `playedByMe` do ponto de vista de quem pediu.
+  `deliveredByMe`, `playedByMe` do ponto de vista de quem pediu, e
+  (v1.2.0, aditivo) `kind` (`"message"`|`"recado"`), `recado` (bool),
+  `autoplayExpiresAt` (ISO; `null` no recado), `autoplayEligible`
+  (bool p/ quem pediu), `expiredForMe` (bool) e `myStatus`
+  (`"nova"`|`"ouvida"`|`"expirada"`|`"cancelada"`|`"enviada"`).
+  Receipt também pode trazer `expiredAt` (ver validade de autoplay).
+- **Validade de autoplay (mensagem normal):**
+  `VOICE_MESSAGE_AUTOPLAY_TTL_MS` (padrão 7200000 = 2 h, exposto em
+  `capabilities.voiceMessageAutoplayTtlMs`, `voiceMessage.autoplayTtlMs`
+  e `clientGuidance.messages.autoplayTtlMs`). Normal (geral ou
+  privada) **não ouvida** e mais velha que isso **não entra na fila de
+  autoplay daquele destinatário** (`pendingMessages` do `/join`,
+  `GET /messages/pending`, evento `voice-messages-pending`): ao
+  entrar/consultar, o servidor grava preguiçosamente
+  `receipt.expiredAt` p/ ele (uma vez) + auditoria `message-expired`,
+  e a mensagem fica `myStatus:"expirada"`, `expiredForMe:true`,
+  `autoplayEligible:false` **para ele** (outro destinatário que ouviu
+  a tempo, ou ainda está dentro da validade, não é afetado). Ela
+  **continua no histórico** (`GET /messages`) e **ouvível
+  manualmente** enquanto o áudio existir (TTL de 24 h inalterado);
+  depois de ouvir, `myStatus` vira `"ouvida"` e sai do resumo.
+- **Resumo de expiradas (`expiredSummary`):**
+  `{ "count": N, "senders": [{ "name", "role", "count" }], "from", "to" }`
+  — normais destinadas a quem pediu, não ouvidas, passadas da
+  validade de autoplay, não canceladas, dentro da retenção de
+  metadados; `from`/`to` = `createdAt` da mais antiga/mais nova
+  (`null` quando `count:0`). Vem na resposta do `POST /join`, no
+  `GET /messages/pending`, no evento `connected` do SSE, no
+  `voice-messages-pending` e (aditivo) no `GET /messages`. O cliente
+  mostra discreto ("N expiradas sem ouvir, de X") e **não toca** a
+  fila velha.
+- **Recado ao entrar (`kind:"recado"`):**
+  `POST /messages?to=<nome>&recado=1` — **somente operador** para
+  **colaborador nomeado** (online, offline, conhecido ou não).
+  `recado=1` com `scope=general`/`to=general`, `to=operator`/`central`,
+  sem `to`, ou remetente colaborador → erro claro
+  (`400 invalid_recado_recipient` / `403 recado_operator_only`;
+  valor inválido de `recado` → `400 invalid_recado`; `recado=0` ou
+  ausente = normal). Recado é `scope:"private"`,
+  `recipientRole:"collaborator"`, `autoplayExpiresAt:null` e **não
+  expira p/ autoplay**: entra na fila `pending` ao entrar mesmo dias
+  depois, até ser ouvido (`played` tira da fila; vários recados tocam
+  uma vez cada, em ordem de criação). O áudio do recado **não é
+  apagado pelo sweep enquanto não ouvido e dentro da retenção**:
+  `expiresAt = createdAt + VOICE_MESSAGE_RETENTION_MS`. Isolamento
+  igual ao privado: só o destinatário recebe/baixa/confirma; terceiro
+  não vê. Cancelar: mesmas regras da normal. Auditoria:
+  `recado-created` e `recado-played` (ver "Auditoria").
 - **Replay:** o áudio **não é apagado quando alguém ouve** (geral tem
   vários ouvintes). Fica disponível (`audioAvailable: true`) até
   **expirar** (TTL), ser **cancelado** ou a retenção purgar os
@@ -230,11 +289,14 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
   `409 already_played`. Cancelar apaga o áudio e avisa os
   destinatários online (`voice-message-cancelled`).
 - **Expiração/retenção:** vencido `VOICE_MESSAGE_TTL_MS` (padrão
-  24 h), o áudio é apagado; se ninguém ouviu, status vira `expired`;
-  se alguém ouviu, continua `played` com os receipts e só o áudio
-  some. Metadados (histórico/auditoria) ficam por
+  24 h), o áudio da mensagem **normal** é apagado; se ninguém ouviu,
+  status vira `expired`; se alguém ouviu, continua `played` com os
+  receipts e só o áudio some. **Recado** só expira em
+  `createdAt + VOICE_MESSAGE_RETENTION_MS` (o sweep não apaga recado
+  não ouvido antes disso). Metadados (histórico/auditoria) ficam por
   `VOICE_MESSAGE_RETENTION_MS` (padrão 7 dias) e depois são purgados.
-  Mantenha a retenção ≥ TTL.
+  Mantenha a retenção ≥ TTL. Expirar p/ autoplay (2 h) **não** apaga
+  áudio nem muda o `status` agregado — é por destinatário.
 - **Limites:** tamanho máximo `VOICE_MESSAGE_MAX_BYTES` (padrão 2 MB,
   acima `413 message_too_large` e nada é guardado); duração alvo de
   até 60 s (`maxDurationSec` no `/config`) — o cliente informa
@@ -250,8 +312,11 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
   receipts, status e expiração.
 - **Entrega automática:** online, evento `voice-message-pending` na
   hora; ao entrar/reconectar, `pendingMessages` no `/join`/`connected`
-  e o evento `voice-messages-pending`. O cliente toca em sequência
-  após o bipe, sem interação. Se o navegador bloquear o autoplay, o
+  e o evento `voice-messages-pending` (com `expiredSummary` ao lado;
+  o evento também sai só com o resumo quando há expiradas e nada p/
+  tocar). A fila só traz o que pode tocar sozinho (normal dentro da
+  validade + recados). O cliente toca em sequência após o bipe, sem
+  interação. Se o navegador bloquear o autoplay, o
   cliente web mostra um único botão de ouvir — no Android (foreground
   service) a reprodução é automática de verdade.
 
@@ -434,6 +499,12 @@ todos estarem com o canal aberto no mesmo instante.
   `endReason`, `recording`. Sem segredos.
 - Mensagens gravadas têm o próprio histórico consultável:
   `GET /messages` (central vê todas; filtros e CSV — ver endpoints).
+  Eventos de mensagem também vão p/ `data/audit.jsonl` com `type`
+  próprio — `message-expired` (expiração p/ autoplay por
+  destinatário), `recado-created`, `recado-played` — com `messageId`,
+  remetente/destinatário e horários, sem segredos. Eles **não** são
+  transmissões: `GET /audit` (json/csv) filtra esses tipos fora de
+  `transmissions`.
 - Sessões de chamada geram registro no `callLog` (quem iniciou, tipo,
   participantes, início/fim/duração/motivo), exposto em `GET /audit`
   (campo `callLog`) e `GET /calls/history`.
@@ -466,7 +537,7 @@ Snapshot completo do modo/features/limites/orientações/negociação
 `OPERATOR_PASSWORD`; não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
-`{ "ok": true, "version": "1.1.0", "protocolVersion": 2,
+`{ "ok": true, "version": "1.2.0", "protocolVersion": 2,
 "communicationMode": "message", "callsEnabled": true }`
 
 ### GET /room — sala, quem está online e quem fala (sem token)
@@ -487,12 +558,16 @@ PIN/senha errados: `401`; 5 tentativas erradas bloqueiam o IP por
 { "user": { "id": "...", "name": "Adriano", "role": "collaborator", "status": "online" },
   "token": "...", "room": { "id": "geral", "name": "Sala Geral" },
   "peers": [ "..." ], "speaker": null, "privateCall": null,
-  "call": null, "pendingMessages": [ "..." ], "cursor": 12,
+  "call": null, "pendingMessages": [ "..." ],
+  "expiredSummary": { "count": 0, "senders": [], "from": null, "to": null },
+  "cursor": 12,
   "config": { "...snapshot igual ao GET /config..." } }
 ```
-`pendingMessages` = fila do usuário (geral não ouvida + privadas para
-ele; vale também para a central), mais antigas primeiro — toque em
-sequência, automaticamente. `call` = resumo da chamada em grupo em
+`pendingMessages` = fila de autoplay do usuário (geral/privadas não
+ouvidas **dentro da validade de autoplay** + recados; vale também
+para a central), mais antigas primeiro — toque em sequência,
+automaticamente. `expiredSummary` = resumo das normais expiradas p/
+ele sem ouvir (não tocar; ver regras). `call` = resumo da chamada em grupo em
 andamento (quem entra já é participante e entra ouvindo) ou `null`;
 `privateCall` é o campo legado (só chamada privada antiga).
 `cursor` = ponto de partida dos eventos.
@@ -509,7 +584,8 @@ Inclui `status`, `call` (resumo ou null), `privateCall` (legado) e
 `?cursor=<cursor do /join>` na primeira conexão; nas reconexões o
 `Last-Event-ID` faz o mesmo papel. O evento `connected` traz
 `speaker`, `call`, `privateCall` (legado), `communicationMode`,
-`config` (snapshot) e `pendingMessages` atuais — use para se
+`config` (snapshot), `pendingMessages` e `expiredSummary` atuais —
+use para se
 ressincronizar após queda (inclusive entrar ouvindo se houver grupo).
 
 ### GET /events/poll?cursor=N&timeout=20 — eventos via long-polling
@@ -569,39 +645,53 @@ formato. Destino na query (ver "Mensagem de voz gravada — regras"):
 - `?scope=general` — geral (qualquer autenticado)
 - `?to=<nome>` — privado da central p/ colaborador (ou header
   `X-Recipient-Name`)
+- `?to=<nome>&recado=1` — **recado ao entrar** (só central, só
+  colaborador nomeado; toca ao entrar mesmo dias depois)
 - `?to=operator` — privado do colaborador p/ central
 
 Opcional: `&durationSec=12.5` (ou header `X-Duration-Sec`), guardado
 com clamp no teto. Resposta `201`:
 ```json
-{ "message": { "id": "...", "scope": "general",
+{ "message": { "id": "...", "kind": "message", "recado": false,
+  "scope": "general",
   "sender": { "id": "...", "name": "Eli", "role": "collaborator", "normalized": "eli" },
   "recipient": null, "recipientNormalized": null, "recipientRole": null,
   "durationSec": 12.5, "createdAt": "...", "expiresAt": "...",
   "sizeBytes": 12345, "mime": "audio/webm", "status": "pending",
   "deliveredAt": null, "playedAt": null, "audioAvailable": true,
   "receipts": [], "receiptsSummary": { "delivered": 0, "played": 0 },
+  "autoplayExpiresAt": "...", "autoplayEligible": false,
+  "expiredForMe": false, "myStatus": "enviada",
   "direction": "sent", "mine": true, "playedByMe": false } }
 ```
-Erros: `400 invalid_recipient` / `invalid_scope` / `empty_audio`,
-`403 private_recipient_not_allowed`, `413 message_too_large`,
-`415 unsupported_audio`.
+Recado: `kind:"recado"`, `recado:true`, `scope:"private"`,
+`recipientRole:"collaborator"`, `autoplayExpiresAt:null`,
+`expiresAt = createdAt + retenção`.
+Erros: `400 invalid_recipient` / `invalid_scope` / `empty_audio` /
+`invalid_recado` / `invalid_recado_recipient`,
+`403 private_recipient_not_allowed` / `recado_operator_only`,
+`413 message_too_large`, `415 unsupported_audio`.
 
 ### GET /known-names — nomes conhecidos (somente operador)
 `{ "names": [{ "name": "Maria Silva", "lastSeen": "...", "online": false }] }`
 
-### GET /messages/pending — sua fila (geral não ouvida + privadas p/ você)
-Mais antigas primeiro. É a mesma fila do `pendingMessages` do join.
+### GET /messages/pending — sua fila de autoplay + resumo de expiradas
+`{ "messages": [...], "expiredSummary": {...} }`, mais antigas
+primeiro. É a mesma fila do `pendingMessages` do join (normal velha
+fora; recado dentro mesmo antigo).
 
 ### GET /messages — recentes / histórico-auditoria
-Mais recentes primeiro; `{ "messages": [...], "total": N }`.
+Mais recentes primeiro; `{ "messages": [...], "total": N,
+"expiredSummary": {...} }` (resumo de quem pediu).
 - Central sem filtro: **todas** (uso de acompanhamento/auditoria).
 - Colaborador, ou central com `?mine=1`: só enviadas + recebidas dele.
-- Filtros: `?scope=general|private`, `?status=pending|delivered|played|expired|cancelled`,
+- Filtros: `?scope=general|private`, `?kind=message|recado`,
+  `?status=pending|delivered|played|expired|cancelled`,
   `?direction=sent|received`, `?person=<nome parcial>` (remetente,
   destinatário ou quem ouviu), `?limit=N` (padrão 100, máx. 500).
 - `?format=csv` (só central): exporta quem/escopo/pra quem/quando/
-  duração/status/entregue para/ouvida por, separador `;` (Excel).
+  duração/status/entregue para/ouvida por + `tipo`/`recado`/
+  `autoplay_expira_em`/`autoplay_expirada_para`, separador `;` (Excel).
 
 ### GET /messages/{id} — status de uma mensagem (quem pode acessar)
 Terceiro em privado alheio: `403 not_recipient`.
@@ -609,7 +699,9 @@ Terceiro em privado alheio: `403 not_recipient`.
 ### GET /messages/{id}/audio — baixar o áudio (replay até expirar)
 Bytes com o mime original; aceita `Range: bytes=inicio-fim` (`206`).
 Baixar sendo destinatário marca o receipt `delivered` da pessoa.
-Expirada: `410 message_expired`; cancelada/sem áudio:
+Normal expirada p/ autoplay continua baixável manualmente enquanto o
+áudio existir. Áudio expirado (TTL): `410 message_expired`;
+cancelada/sem áudio:
 `410 message_unavailable`; sem acesso: `403 not_recipient`.
 
 ### POST /messages/{id}/delivered — destinatário confirma entrega/início
@@ -618,7 +710,7 @@ Receipt por pessoa; o áudio **continua** no servidor (replay/outros
 ouvintes). Remetente e central recebem `voice-message-status`.
 
 ### POST /messages/{id}/cancel — cancelar (remetente ou central)
-Enquanto ninguém ouviu. Já ouvida: `409 already_played`; já cancelada:
+Vale p/ normal e recado, enquanto ninguém ouviu. Já ouvida: `409 already_played`; já cancelada:
 `409 already_cancelled`; expirada: `409 message_expired`; sem
 permissão: `403 cancel_not_allowed`. Apaga o áudio e emite
 `voice-message-cancelled` para os destinatários online.
@@ -650,7 +742,7 @@ Sem gravação: `404 recording_unavailable`.
 
 | type                      | campos                    | quem recebe        |
 |---------------------------|---------------------------|--------------------|
-| `connected`               | `speaker`, `call`, `privateCall`, `communicationMode`, `config`, `pendingMessages` | você, ao abrir SSE |
+| `connected`               | `speaker`, `call`, `privateCall`, `communicationMode`, `config`, `pendingMessages`, `expiredSummary` | você, ao abrir SSE |
 | `user-joined`             | `user {id,name,role,status,audioReady}` | todos (menos quem entrou) |
 | `user-left`               | `userId`, `reason`        | todos              |
 | `user-status`             | `user {id,name,role,status,audioReady}` | todos     |
@@ -664,7 +756,7 @@ Sem gravação: `404 recording_unavailable`.
 | `private-call-delivered`  | `call`                    | só o operador (legado) |
 | `private-floor`           | `callId`, `speaker`       | só o par (legado)  |
 | `private-call-ended`      | `call`, `reason`          | só o par (legado)  |
-| `voice-messages-pending`  | `messages`                | só você, ao entrar |
+| `voice-messages-pending`  | `messages`, `expiredSummary` | só você, ao entrar (também só com resumo, sem fila) |
 | `voice-message-pending`   | `message`                 | destinatários online |
 | `voice-message-status`    | `message` (com receipts)  | central + remetente |
 | `voice-message-cancelled` | `message`                 | destinatários + central + remetente |
@@ -683,10 +775,12 @@ Todo evento SSE/poll tem `seq` crescente e `ts` ISO.
 Códigos: `invalid_name` (400), `invalid_role` (400),
 `invalid_target` (400), `invalid_format` (400),
 `invalid_recipient` (400), `invalid_scope` (400), `empty_audio` (400),
+`invalid_recado` (400), `invalid_recado_recipient` (400),
 `unauthorized` (401), `invalid_pin` (401),
 `invalid_operator_password` (401), `operator_unavailable` (403),
 `operator_only` (403), `not_participant` (403), `target_only` (403),
 `not_recipient` (403), `private_recipient_not_allowed` (403),
+`recado_operator_only` (403),
 `cancel_not_allowed` (403), `live_disabled` (403),
 `calls_disabled` (403), `end_not_allowed` (403),
 `peer_offline` (404), `call_not_found` (404), `not_found` (404),
@@ -729,7 +823,12 @@ curl -X POST "http://localhost:3000/api/v1/messages?to=Maria%20Silva" \
   -H 'Authorization: Bearer TOKEN_DA_CENTRAL' \
   -H 'Content-Type: audio/webm' --data-binary @mensagem.webm
 
-# fila, baixar, confirmar ouvida, ouvir de novo (replay)
+# recado ao entrar (só central -> colaborador nomeado; toca ao entrar)
+curl -X POST "http://localhost:3000/api/v1/messages?to=Maria%20Silva&recado=1" \
+  -H 'Authorization: Bearer TOKEN_DA_CENTRAL' \
+  -H 'Content-Type: audio/webm' --data-binary @recado.webm
+
+# fila (+ expiredSummary), baixar, confirmar ouvida, ouvir de novo (replay)
 curl http://localhost:3000/api/v1/messages/pending -H 'Authorization: Bearer TOKEN'
 curl http://localhost:3000/api/v1/messages/ID_DA_MENSAGEM/audio \
   -H 'Authorization: Bearer TOKEN' -o mensagem.webm
@@ -780,8 +879,9 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
 | `OPERATOR_PASSWORD` | senha da central; **sem ela, papel operator indisponível** |
 | `PRIVATE_CALL_TIMEOUT_MS` | inatividade até encerrar a chamada (grupo/individual/privada; padrão 300000 = 5 min) |
 | `VOICE_MESSAGE_MAX_BYTES` | tamanho máximo da mensagem (padrão 2097152 = 2 MB) |
-| `VOICE_MESSAGE_TTL_MS` | validade p/ ouvir/replay antes de expirar (padrão 86400000 = 24 h) |
-| `VOICE_MESSAGE_RETENTION_MS` | retenção dos metadados/histórico (padrão 7 dias; manter ≥ TTL) |
+| `VOICE_MESSAGE_TTL_MS` | validade do áudio da normal p/ ouvir/replay antes de expirar (padrão 86400000 = 24 h) |
+| `VOICE_MESSAGE_AUTOPLAY_TTL_MS` | validade de autoplay da normal: passou sem ouvir, não toca sozinha p/ aquele destinatário (padrão 7200000 = 2 h; recado não tem essa validade) |
+| `VOICE_MESSAGE_RETENTION_MS` | retenção dos metadados/histórico e do áudio do recado (padrão 7 dias; manter ≥ TTL) |
 | `SENTINELA_DATA_DIR` | pasta de dados alternativa (testes; padrão `data/`) |
 | `RECORD_AUDIO` | `1` grava WAV de cada transmissão ao vivo (padrão: desligado) |
 | `RECORDING_RETENTION_DAYS` | dias até apagar gravações (padrão 7) |
@@ -806,8 +906,13 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
   persistente, SSE/long-polling vivo com a tela apagada; ao receber
   `voice-message-pending` (ou a fila do join), bipe + tocar em
   sequência com audio focus, confirmar `played` ao fim de cada uma.
-  Se o aparelho estava offline, a fila chega no próximo join — nada
-  se perde dentro da validade.
+  Se o aparelho estava offline, a fila chega no próximo join — mas
+  normal passada da validade de autoplay **não toca**: mostre o
+  `expiredSummary` discreto e deixe ouvir manualmente na lista
+  (`myStatus:"expirada"`). **Recado** (`kind:"recado"`) toca ao
+  entrar mesmo dias depois, com destaque "Recado da Central"; a
+  central deixa recado com `?to=<nome>&recado=1` se
+  `features.recadoAoEntrar`/`clientGuidance.messages` vierem ligados.
 - **Chamadas (qualquer modo):** botões de grupo e individual por
   pessoa se `features.groupCall`/`clientGuidance.calls` ligados; ao
   receber `call-started` (ou `call` no join/`connected`), bipe +

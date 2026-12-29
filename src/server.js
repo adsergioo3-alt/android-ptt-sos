@@ -36,6 +36,15 @@
 //   NÃO é apagado quando o primeiro ouve), cancelável pelo remetente
 //   ou pela central enquanto ninguém ouviu. Isolamento no servidor:
 //   terceiro não lista/baixa/confirma privado alheio.
+// - Mensagem atrasada x recado (v1.2.0): mensagem NORMAL não ouvida
+//   só toca sozinha dentro da validade de autoplay
+//   (VOICE_MESSAGE_AUTOPLAY_TTL_MS, padrão 2 h); depois disso sai da
+//   fila de autoplay DAQUELE destinatário (status "expirada" p/ ele,
+//   resumo expiredSummary ao entrar), mas continua no histórico e
+//   ouvível manualmente enquanto o áudio existir (TTL de 24 h).
+//   RECADO AO ENTRAR (?to=<nome>&recado=1, só central -> colaborador
+//   nomeado) não expira p/ autoplay: fica na fila até ser ouvido,
+//   mesmo dias depois (áudio retido até VOICE_MESSAGE_RETENTION_MS).
 // - Eventos em tempo real: SSE (/api/v1/events) ou long-polling
 //   (/api/v1/events/poll) para plataformas sem suporte a SSE
 // - Voz ao vivo PELO SERVIDOR (v1.6.0, sem WebRTC/TURN): WebSocket em
@@ -175,10 +184,16 @@ function configSnapshot(clientProtocol = null) {
       individualCall: calls, // alias de privateCall
       privateCalls: calls,   // campo legado (plural), mesmo valor
       audit: true,
+      // v1.2.0: recado ao entrar (central -> colaborador, toca ao
+      // entrar mesmo dias depois) + resumo de mensagens normais que
+      // expiraram p/ autoplay sem serem ouvidas.
+      recadoAoEntrar: true,
+      expiredSummary: true,
     },
     capabilities: {
       voiceMessageMaxBytes: voiceMaxBytes(),
       voiceMessageTtlMs: voiceTtlMs(),
+      voiceMessageAutoplayTtlMs: voiceAutoplayTtlMs(),
       voiceMessageRetentionMs: voiceRetentionMs(),
       voiceMessageMaxDurationSec: VOICE_MAX_DURATION_SEC,
       voiceMessageMimeTypes: Object.keys(VOICE_FORMATS),
@@ -195,6 +210,15 @@ function configSnapshot(clientProtocol = null) {
       destinations: {
         collaborator: ["general", "operator"],
         operator: ["general", "collaborator"],
+      },
+      // Mensagens atrasadas/recado: o cliente NÃO toca fila velha
+      // (o servidor já filtra pendingMessages), mostra o resumo de
+      // expiradas e destaca o recado da central ao entrar.
+      messages: {
+        autoplayTtlMs: voiceAutoplayTtlMs(),
+        expiredSummary: true,
+        recadoAoEntrar: true,
+        recadoAutoplay: true,
       },
       // Chamadas: entrar ouvindo automaticamente ao receber
       // call-started (abrir o WS de áudio e confirmar prontidão) e
@@ -235,6 +259,7 @@ function configSnapshot(clientProtocol = null) {
     voiceMessage: {
       maxBytes: voiceMaxBytes(),
       ttlMs: voiceTtlMs(),
+      autoplayTtlMs: voiceAutoplayTtlMs(),
       retentionMs: voiceRetentionMs(),
       maxDurationSec: VOICE_MAX_DURATION_SEC,
       mimeTypes: Object.keys(VOICE_FORMATS),
@@ -253,6 +278,14 @@ function voiceMaxBytes() {
 function voiceTtlMs() {
   const n = Number(process.env.VOICE_MESSAGE_TTL_MS);
   return Number.isFinite(n) && n > 0 ? n : 24 * 60 * 60 * 1000; // 24 h
+}
+// Validade de AUTOPLAY da mensagem normal: passou disso sem ouvir,
+// ela não toca mais sozinha p/ aquele destinatário (sai da fila
+// pending, entra no resumo de expiradas), mas o áudio continua
+// ouvível manualmente até o TTL acima. Recado não tem essa validade.
+function voiceAutoplayTtlMs() {
+  const n = Number(process.env.VOICE_MESSAGE_AUTOPLAY_TTL_MS);
+  return Number.isFinite(n) && n > 0 ? n : 2 * 60 * 60 * 1000; // 2 h
 }
 function voiceRetentionMs() {
   const n = Number(process.env.VOICE_MESSAGE_RETENTION_MS);
@@ -305,8 +338,14 @@ function normalizeMessage(m) {
     role: m.sender?.role || "operator",
     normalized: m.sender?.normalized || normalizeName(m.sender?.name || "Central"),
   };
-  const scope = m.scope === "general" ? "general" : "private";
+  // kind: "message" (normal, com validade de autoplay) ou "recado"
+  // (recado ao entrar da central: privado p/ colaborador nomeado,
+  // sem validade de autoplay). Mensagem antiga sem kind = normal.
+  const kind = (m.kind === "recado" || m.recado === true) ? "recado" : "message";
+  const scope = kind === "recado" ? "private"
+    : (m.scope === "general" ? "general" : "private");
   const recipientRole = scope === "general" ? null
+    : kind === "recado" ? "collaborator"
     : (m.recipientRole === "operator" ? "operator" : "collaborator");
   let receipts = (m.receipts && typeof m.receipts === "object") ? { ...m.receipts } : {};
   if (!Object.keys(receipts).length && scope === "private" &&
@@ -318,7 +357,7 @@ function normalizeMessage(m) {
     };
   }
   const normalized = {
-    ...m, scope, sender, recipientRole,
+    ...m, kind, recado: kind === "recado", scope, sender, recipientRole,
     recipient: scope === "general" ? null : (m.recipient ?? null),
     recipientNormalized: scope === "general" ? null : (m.recipientNormalized ?? null),
     durationSec: typeof m.durationSec === "number" ? m.durationSec : null,
@@ -372,6 +411,128 @@ function receiptOf(m, identity) {
 function audioAvailable(m) {
   return !!m.file && m.status !== "cancelled" && m.status !== "expired";
 }
+// ----- validade de autoplay / expirada por destinatário / recado -----
+// Recado nunca expira p/ autoplay (autoplayExpiresAt = null): entra
+// na fila ao entrar até ser ouvido. Normal: criada + autoplay TTL.
+function autoplayExpiresAtMs(m) {
+  if (m.kind === "recado") return null;
+  const created = Date.parse(m.createdAt);
+  return Number.isNaN(created) ? null : created + voiceAutoplayTtlMs();
+}
+function autoplayPassed(m, now = Date.now()) {
+  const at = autoplayExpiresAtMs(m);
+  return at !== null && now >= at;
+}
+// Expirada PARA ESTE destinatário: normal não ouvida que passou da
+// validade de autoplay (ou áudio já expirado pelo TTL), sem ter sido
+// cancelada. Quem ouviu (mesmo manualmente depois) não está expirado.
+function expiredForIdentity(m, identity, now = Date.now()) {
+  if (!isRecipientParty(m, identity)) return false;
+  if (m.status === "cancelled" || receiptOf(m, identity)?.playedAt) return false;
+  return autoplayPassed(m, now) || m.status === "expired";
+}
+// Pode tocar sozinha p/ quem pediu: destinatário, não ouvida, áudio
+// disponível e (recado OU dentro da validade de autoplay).
+function autoplayEligibleFor(m, identity, now = Date.now()) {
+  return audioAvailable(m) && isRecipientParty(m, identity) &&
+    !receiptOf(m, identity)?.playedAt && !autoplayPassed(m, now);
+}
+// Status do ponto de vista de quem pediu (aditivo ao status agregado).
+function myStatusFor(m, identity, now = Date.now()) {
+  if (m.status === "cancelled") return "cancelada";
+  if (isSender(m, identity)) return "enviada";
+  if (isRecipientParty(m, identity)) {
+    if (receiptOf(m, identity)?.playedAt) return "ouvida";
+    if (expiredForIdentity(m, identity, now)) return "expirada";
+    return "nova";
+  }
+  // Observador (ex.: outra central na lista de auditoria): deriva do
+  // agregado, sem inventar receipt p/ quem não é parte.
+  if (m.status === "expired") return "expirada";
+  if (Object.values(m.receipts || {}).some((r) => r.playedAt)) return "ouvida";
+  return "nova";
+}
+// Auditoria de eventos de mensagem (expiração por destinatário,
+// recado criado/ouvido) no mesmo audit.jsonl, com `type` próprio.
+// listAudit (transmissões) filtra esses tipos — ver src/audit.js.
+// Falha de auditoria nunca derruba o fluxo da mensagem.
+function appendMessageAudit(entry) {
+  try {
+    audit.appendAudit({ id: crypto.randomUUID(), ...entry });
+  } catch (err) {
+    console.log(`[mensagens] falha ao gravar auditoria: ${err.message}`);
+  }
+}
+// Expiração preguiçosa POR DESTINATÁRIO: quando ele entra/consulta e
+// há normal não ouvida passada da validade de autoplay, grava
+// receipt.expiredAt (uma vez só) + auditoria "message-expired".
+// Não apaga áudio nem muda o status agregado: continua ouvível
+// manualmente enquanto o áudio existir.
+function markExpiredForIdentity(identity, now = Date.now()) {
+  if (!identity) return 0;
+  let marked = 0;
+  for (const raw of store.listMessages()) {
+    const m = normalizeMessage(raw);
+    if (m.kind === "recado" || m.status === "cancelled") continue;
+    if (!isRecipientParty(m, identity) || !autoplayPassed(m, now)) continue;
+    const receipt = receiptOf(m, identity);
+    if (receipt?.playedAt || receipt?.expiredAt) continue;
+    const expiredAt = new Date(now).toISOString();
+    const receipts = { ...m.receipts, [identity.key]: {
+      name: identity.name, role: identity.role,
+      deliveredAt: receipt?.deliveredAt || null, playedAt: null,
+      expiredAt,
+    } };
+    store.updateMessage(m.id, {
+      kind: m.kind, recado: m.recado, scope: m.scope, sender: m.sender,
+      recipientRole: m.recipientRole, receipts,
+      status: aggregateStatus({ ...m, receipts }),
+    });
+    appendMessageAudit({
+      type: "message-expired", startedAt: expiredAt,
+      messageId: m.id, kind: m.kind, scope: m.scope,
+      sender: { name: m.sender.name, role: m.sender.role },
+      recipient: { name: identity.name, role: identity.role },
+      createdAt: m.createdAt,
+      autoplayExpiresAt: new Date(autoplayExpiresAtMs(m)).toISOString(),
+    });
+    marked++;
+  }
+  return marked;
+}
+// Resumo discreto ao entrar: quantas normais destinadas a ele
+// expiraram p/ autoplay sem ouvir (não canceladas, dentro da
+// retenção de metadados), de quem e em que período (createdAt).
+// Recado nunca entra aqui. from/to = null quando count = 0.
+function expiredSummaryForIdentity(identity, now = Date.now()) {
+  const empty = { count: 0, senders: [], from: null, to: null };
+  if (!identity) return empty;
+  sweepMessages();
+  markExpiredForIdentity(identity, now);
+  const cutoff = now - voiceRetentionMs();
+  const expired = store.listMessages().map(normalizeMessage)
+    .filter((m) => m.kind !== "recado" && m.status !== "cancelled" &&
+      isRecipientParty(m, identity) &&
+      !receiptOf(m, identity)?.playedAt && autoplayPassed(m, now) &&
+      Date.parse(m.createdAt) >= cutoff)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  if (!expired.length) return empty;
+  const bySender = new Map();
+  for (const m of expired) {
+    const key = senderKeyOf(m);
+    const entry = bySender.get(key) ||
+      { name: m.sender.name, role: m.sender.role, count: 0 };
+    entry.count++;
+    bySender.set(key, entry);
+  }
+  return {
+    count: expired.length,
+    senders: [...bySender.values()].sort((a, b) =>
+      b.count - a.count || a.name.localeCompare(b.name)),
+    from: expired[0].createdAt,
+    to: expired[expired.length - 1].createdAt,
+  };
+}
 
 function messageSummary(m) {
   if (!m) return null;
@@ -379,8 +540,12 @@ function messageSummary(m) {
   const { file, receipts, ...rest } = n; // caminho interno nunca vai p/ cliente
   const receiptList = Object.values(receipts)
     .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  const autoplayAt = autoplayExpiresAtMs(n);
   return {
     ...rest,
+    kind: n.kind, recado: n.recado,
+    // null no recado (não expira p/ autoplay).
+    autoplayExpiresAt: autoplayAt === null ? null : new Date(autoplayAt).toISOString(),
     audioAvailable: audioAvailable(n),
     receipts: receiptList,
     receiptsSummary: {
@@ -402,6 +567,11 @@ function messageSummaryFor(m, identity) {
     mine,
     deliveredByMe: !!receipt?.deliveredAt,
     playedByMe: !!receipt?.playedAt,
+    // v1.2.0 (aditivo): kind/recado/autoplayExpiresAt vêm do resumo
+    // base; estes três são do ponto de vista de quem pediu.
+    autoplayEligible: autoplayEligibleFor(n, identity),
+    expiredForMe: expiredForIdentity(n, identity),
+    myStatus: myStatusFor(n, identity),
   };
 }
 function messageFilePath(m) {
@@ -441,22 +611,35 @@ function recordReceipt(m, identity, kind) {
   receipt.name = identity.name;
   let changed = false;
   if (!receipt.deliveredAt) { receipt.deliveredAt = now; changed = true; }
-  if (kind === "played" && !receipt.playedAt) { receipt.playedAt = now; changed = true; }
+  const newlyPlayed = kind === "played" && !receipt.playedAt;
+  if (newlyPlayed) { receipt.playedAt = now; changed = true; }
   if (!changed) return { message: n, changed: false };
   const receipts = { ...n.receipts, [identity.key]: receipt };
   const updated = store.updateMessage(n.id, {
+    kind: n.kind, recado: n.recado,
     scope: n.scope, sender: n.sender, recipientRole: n.recipientRole,
     durationSec: n.durationSec, receipts,
     deliveredAt: n.deliveredAt || receipt.deliveredAt,
     playedAt: n.playedAt || receipt.playedAt,
     status: aggregateStatus({ ...n, receipts }),
   });
+  // Recado ouvido sai da fila p/ sempre (played) e fica auditado.
+  if (newlyPlayed && n.kind === "recado")
+    appendMessageAudit({
+      type: "recado-played", startedAt: now,
+      messageId: n.id, kind: n.kind, scope: n.scope,
+      sender: { name: n.sender.name, role: n.sender.role },
+      recipient: { name: identity.name, role: identity.role },
+      createdAt: n.createdAt,
+    });
   return { message: normalizeMessage(updated || n), changed: true };
 }
 // Expiração: vencido o TTL, o áudio é apagado (fim do replay). Se
 // ninguém ouviu, status vira "expired" (como antes); se alguém ouviu,
 // o status continua "played" e os receipts guardam quem/quando — só o
 // áudio some. Metadado fica pela retenção e depois é purgado.
+// Recado: expiresAt = createdAt + retenção, então o sweep NÃO apaga
+// recado não ouvido antes disso (ele precisa tocar ao entrar).
 function sweepMessages() {
   const now = Date.now();
   for (const raw of store.listMessages()) {
@@ -466,6 +649,7 @@ function sweepMessages() {
     deleteMessageAudio(m);
     const nobodyPlayed = !Object.values(m.receipts).some((r) => r.playedAt);
     const updated = store.updateMessage(m.id, {
+      kind: m.kind, recado: m.recado,
       scope: m.scope, sender: m.sender, recipientRole: m.recipientRole,
       receipts: m.receipts, file: null,
       expiredAt: m.expiredAt || new Date().toISOString(),
@@ -475,14 +659,17 @@ function sweepMessages() {
   }
   store.purgeMessages(now - voiceRetentionMs());
 }
-// Fila offline de um usuário: geral que ele ainda não ouviu + privadas
-// para ele ainda não ouvidas, dentro da validade, mais antigas primeiro.
+// Fila de autoplay de um usuário: geral que ele ainda não ouviu +
+// privadas para ele ainda não ouvidas, mais antigas primeiro — mas
+// normal passada da validade de autoplay NÃO entra (expirada p/ ele;
+// fica no histórico p/ ouvir manualmente). Recado entra sempre,
+// mesmo antigo, até ser ouvido (ordem de criação).
 function pendingMessagesForIdentity(identity) {
   if (!identity) return [];
   sweepMessages();
+  markExpiredForIdentity(identity);
   return store.listMessages().map(normalizeMessage)
-    .filter((m) => audioAvailable(m) && isRecipientParty(m, identity) &&
-      !receiptOf(m, identity)?.playedAt)
+    .filter((m) => autoplayEligibleFor(m, identity))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .map((m) => messageSummaryFor(m, identity));
 }
@@ -1082,9 +1269,14 @@ const server = http.createServer(async (req, res) => {
     // Mensagens aguardando este usuário (geral não ouvida + privadas
     // para ele; vale também para a central): o cliente toca em
     // sequência automaticamente, sem interação (ver docs/API.md).
-    const pendingMessages = pendingMessagesForIdentity(identityOf(id));
-    if (pendingMessages.length)
-      pushEvent("voice-messages-pending", { messages: pendingMessages }, { to: id });
+    // Normal velha não entra na fila: vira expiredSummary (resumo
+    // discreto); recado antigo entra na fila normalmente.
+    const myIdentity = identityOf(id);
+    const pendingMessages = pendingMessagesForIdentity(myIdentity);
+    const expiredSummary = expiredSummaryForIdentity(myIdentity);
+    if (pendingMessages.length || expiredSummary.count)
+      pushEvent("voice-messages-pending",
+        { messages: pendingMessages, expiredSummary }, { to: id });
     return send(res, 200, {
       user,
       token,
@@ -1094,6 +1286,7 @@ const server = http.createServer(async (req, res) => {
       privateCall: legacyPrivateSummary(currentCallOf(id)),
       call: callSummary(currentCallOf(id)),
       pendingMessages,
+      expiredSummary,
       cursor: seq,
       // Snapshot do contrato (mesmo conteúdo do GET /config, com a
       // negociação da versão de protocolo que o cliente mandou).
@@ -1155,7 +1348,8 @@ const server = http.createServer(async (req, res) => {
       call: callSummary(currentCallOf(me)),
       communicationMode: communicationMode(),
       config: configSnapshot(clientProtocolVersion(req, url)),
-      pendingMessages: pendingMessagesForIdentity(identityOf(me)) })}\n\n`);
+      pendingMessages: pendingMessagesForIdentity(identityOf(me)),
+      expiredSummary: expiredSummaryForIdentity(identityOf(me)) })}\n\n`);
     const ping = setInterval(() => res.write(": ping\n\n"), 25000);
     req.on("close", () => { clearInterval(ping); presence.get(me)?.sse.delete(res); });
     return;
@@ -1370,6 +1564,9 @@ const server = http.createServer(async (req, res) => {
   //   com o uso antigo; header X-Recipient-Name também vale).
   // - ?to=operator (ou ?scope=private sem to, sendo colaborador):
   //   PRIVADO do colaborador para a central.
+  // - ?to=<nome>&recado=1: RECADO AO ENTRAR — só central, só p/
+  //   colaborador nomeado (online/offline/conhecido ou não); não
+  //   expira p/ autoplay, toca ao entrar até ser ouvido.
   // Privado é só central<->colaborador: colaborador para outro
   // colaborador pelo nome é recusado (use o geral).
   if (route === "POST /api/v1/messages") {
@@ -1381,6 +1578,10 @@ const server = http.createServer(async (req, res) => {
     const toNormalized = normalizeName(toRaw);
     const wantsGeneral = scopeParam === "general" ||
       ["general", "geral", "all", "*"].includes(toNormalized);
+    // recado=1 (também true/sim/yes); 0/false/nao/no = mensagem normal.
+    const recadoRaw = String(url.searchParams.get("recado") || "")
+      .trim().toLowerCase();
+    const wantsRecado = ["1", "true", "sim", "yes"].includes(recadoRaw);
     let scope = null, recipientName = null, recipientNormalized = null,
       recipientRole = null;
     const rejectRecipient = (status, code, message) => {
@@ -1389,6 +1590,23 @@ const server = http.createServer(async (req, res) => {
     };
     if (scopeParam && !["general", "private"].includes(scopeParam))
       return rejectRecipient(400, "invalid_scope", "scope deve ser general ou private");
+    if (recadoRaw && !wantsRecado &&
+        !["0", "false", "nao", "não", "no"].includes(recadoRaw))
+      return rejectRecipient(400, "invalid_recado",
+        "recado deve ser 1 (recado ao entrar) ou ausente/0 (mensagem normal)");
+    if (wantsRecado) {
+      if (myRole !== "operator")
+        return rejectRecipient(403, "recado_operator_only",
+          "recado ao entrar é só da central para um colaborador nomeado; " +
+          "colaborador envia mensagem normal (?scope=general ou ?to=operator)");
+      if (wantsGeneral)
+        return rejectRecipient(400, "invalid_recado_recipient",
+          "recado ao entrar não pode ser geral; informe ?to=<nome do colaborador>&recado=1");
+      if (!toNormalized || toNormalized === "operator" || toNormalized === "central")
+        return rejectRecipient(400, "invalid_recado_recipient",
+          "recado ao entrar é para um colaborador nomeado: informe ?to=<nome>&recado=1 " +
+          "(não vale para a central nem sem destinatário)");
+    }
     if (wantsGeneral) {
       if (scopeParam === "private")
         return rejectRecipient(400, "invalid_recipient",
@@ -1443,6 +1661,8 @@ const server = http.createServer(async (req, res) => {
     const now = new Date();
     const message = store.addMessage({
       id,
+      kind: wantsRecado ? "recado" : "message",
+      recado: wantsRecado,
       scope,
       sender: { id: me, name: meIdentity.name, role: meIdentity.role,
         normalized: meIdentity.normalized },
@@ -1452,7 +1672,11 @@ const server = http.createServer(async (req, res) => {
       durationSec,
       receipts: {}, // entregue/ouvida por destinatário (identityKey)
       createdAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + voiceTtlMs()).toISOString(),
+      // Normal: áudio expira no TTL (24 h). Recado: áudio retido até
+      // a retenção de metadados — o sweep não apaga antes disso, p/
+      // ele tocar ao entrar mesmo dias depois, até ser ouvido.
+      expiresAt: new Date(now.getTime() +
+        (wantsRecado ? voiceRetentionMs() : voiceTtlMs())).toISOString(),
       sizeBytes: size,
       mime,
       status: "pending", // agregado: pending -> delivered -> played | cancelled | expired
@@ -1462,12 +1686,23 @@ const server = http.createServer(async (req, res) => {
     // Nome passa a ser conhecido: dá para enviar de novo com ele offline.
     if (recipientRole === "collaborator")
       store.upsertKnownName(recipientName, recipientNormalized, null);
+    if (wantsRecado)
+      appendMessageAudit({
+        type: "recado-created", startedAt: now.toISOString(),
+        messageId: id, kind: "recado", scope,
+        sender: { name: meIdentity.name, role: meIdentity.role },
+        recipient: { name: recipientName, role: "collaborator" },
+        createdAt: now.toISOString(), expiresAt: message.expiresAt,
+      });
     const summary = messageSummaryFor(message, meIdentity);
     // Destinatários online avisados na hora para tocar sozinho; quem
     // está offline (ou entrar depois, no geral) pega na fila do join.
+    // Resumo do ponto de vista do destinatário (kind/recado/myStatus/
+    // autoplayEligible); p/ geral recém-criada vale p/ todos.
     const onlineTargets = onlineRecipientIds(message);
     if (onlineTargets.length)
-      pushEvent("voice-message-pending", { message: messageSummary(message) },
+      pushEvent("voice-message-pending",
+        { message: messageSummaryFor(message, identityOf(onlineTargets[0])) },
         { to: onlineTargets });
     pushMessageStatus(message);
     return send(res, 201, { message: summary });
@@ -1484,11 +1719,13 @@ const server = http.createServer(async (req, res) => {
     })) });
   }
 
-  // Pendentes do próprio usuário: geral ainda não ouvida + privadas
-  // para ele ainda não ouvidas, mais antigas primeiro (fila offline).
+  // Pendentes do próprio usuário: fila de autoplay (geral/privadas
+  // não ouvidas dentro da validade + recados, mais antigas primeiro)
+  // e o resumo das normais expiradas p/ ele sem ouvir.
   if (route === "GET /api/v1/messages/pending")
     return send(res, 200, {
       messages: pendingMessagesForIdentity(identityOf(me)),
+      expiredSummary: expiredSummaryForIdentity(identityOf(me)),
     });
 
   // Mensagens recentes / histórico-auditoria.
@@ -1502,6 +1739,8 @@ const server = http.createServer(async (req, res) => {
   if (route === "GET /api/v1/messages") {
     sweepMessages();
     const identity = identityOf(me);
+    // Consultar a lista conta p/ expiração preguiçosa por destinatário.
+    markExpiredForIdentity(identity);
     const format = url.searchParams.get("format") || "json";
     if (!["json", "csv"].includes(format))
       return fail(res, 400, "invalid_format", "format deve ser json ou csv");
@@ -1509,6 +1748,7 @@ const server = http.createServer(async (req, res) => {
       return fail(res, 403, "operator_only", "exportação de auditoria somente para o operador da central");
     const status = url.searchParams.get("status");
     const scopeFilter = url.searchParams.get("scope");
+    const kindFilter = url.searchParams.get("kind"); // message|recado
     const direction = url.searchParams.get("direction");
     const person = normalizeName(url.searchParams.get("person") || "");
     const mineOnly = myRole !== "operator" ||
@@ -1518,6 +1758,7 @@ const server = http.createServer(async (req, res) => {
       .filter((m) => !mineOnly || isSender(m, identity) || isRecipientParty(m, identity))
       .filter((m) => !status || m.status === status)
       .filter((m) => !scopeFilter || m.scope === scopeFilter)
+      .filter((m) => !kindFilter || m.kind === kindFilter)
       .filter((m) => !direction ||
         (direction === "sent" ? isSender(m, identity)
           : direction === "received" ? isRecipientParty(m, identity) : true))
@@ -1536,9 +1777,11 @@ const server = http.createServer(async (req, res) => {
         "id", "criada_em", "remetente", "papel_remetente", "escopo",
         "destinatario", "duracao_seg", "tamanho_bytes", "status",
         "entregue_para", "ouvida_por", "expira_em",
+        "tipo", "recado", "autoplay_expira_em", "autoplay_expirada_para",
       ].join(";")];
       for (const m of page) {
         const receipts = Object.values(m.receipts);
+        const autoplayAt = autoplayExpiresAtMs(m);
         lines.push([
           m.id, m.createdAt, m.sender.name, m.sender.role, m.scope,
           m.scope === "general" ? "(geral)"
@@ -1547,6 +1790,9 @@ const server = http.createServer(async (req, res) => {
           receipts.filter((r) => r.deliveredAt).map((r) => r.name).join(", "),
           receipts.filter((r) => r.playedAt).map((r) => r.name).join(", "),
           m.expiresAt,
+          m.kind, m.recado ? "sim" : "nao",
+          autoplayAt === null ? "" : new Date(autoplayAt).toISOString(),
+          receipts.filter((r) => r.expiredAt).map((r) => r.name).join(", "),
         ].map(cell).join(";"));
       }
       res.writeHead(200, {
@@ -1560,6 +1806,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, {
       messages: page.map((m) => messageSummaryFor(m, identity)),
       total: all.length,
+      expiredSummary: expiredSummaryForIdentity(identity),
     });
   }
 
@@ -1569,7 +1816,7 @@ const server = http.createServer(async (req, res) => {
     sweepMessages();
     const raw = store.getMessage(msgMatch[1]);
     if (!raw) return fail(res, 404, "message_not_found", "mensagem não encontrada");
-    const message = normalizeMessage(raw);
+    let message = normalizeMessage(raw);
     const action = msgMatch[2] || null;
     const identity = identityOf(me);
 
@@ -1578,7 +1825,9 @@ const server = http.createServer(async (req, res) => {
     if (!action && req.method === "GET") {
       if (!canAccessMessage(message, identity))
         return fail(res, 403, "not_recipient", "mensagem privada de outra pessoa");
-      return send(res, 200, { message: messageSummaryFor(message, identity) });
+      markExpiredForIdentity(identity);
+      const current = normalizeMessage(store.getMessage(message.id) || message);
+      return send(res, 200, { message: messageSummaryFor(current, identity) });
     }
 
     // Baixar/ouvir o áudio (replay liberado até expirar/cancelar).
@@ -1594,6 +1843,12 @@ const server = http.createServer(async (req, res) => {
       const full = messageFilePath(message);
       if (!full || !fs.existsSync(full))
         return fail(res, 410, "message_unavailable", "áudio não está mais disponível");
+      // Ouvir manualmente depois da validade de autoplay continua
+      // liberado; a expiração p/ este destinatário fica registrada.
+      if (canConfirmMessage(message, identity)) {
+        markExpiredForIdentity(identity);
+        message = normalizeMessage(store.getMessage(message.id) || message);
+      }
       if (canConfirmMessage(message, identity)) {
         const { message: current, changed } = recordReceipt(message, identity, "delivered");
         if (changed) pushMessageStatus(current);
@@ -1641,6 +1896,10 @@ const server = http.createServer(async (req, res) => {
         return fail(res, 410, "message_expired", "mensagem expirada antes de ser ouvida");
       if (message.status === "cancelled")
         return fail(res, 410, "message_unavailable", "mensagem cancelada");
+      // Confirmar depois da validade de autoplay (ouviu manualmente):
+      // registra a expiração p/ ele antes do receipt de ouvida.
+      markExpiredForIdentity(identity);
+      message = normalizeMessage(store.getMessage(message.id) || message);
       const { message: current, changed } = recordReceipt(message, identity, action);
       if (changed) pushMessageStatus(current);
       return send(res, 200, { ok: true, message: messageSummaryFor(current, identity) });
@@ -1662,6 +1921,7 @@ const server = http.createServer(async (req, res) => {
           "não dá para cancelar: pelo menos um destinatário já ouviu");
       deleteMessageAudio(message);
       const current = store.updateMessage(message.id, {
+        kind: message.kind, recado: message.recado,
         scope: message.scope, sender: message.sender,
         recipientRole: message.recipientRole, receipts: message.receipts,
         status: "cancelled", cancelledAt: new Date().toISOString(), file: null,

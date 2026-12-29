@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.1.0
+# Sentinela XP 📻 — v1.2.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
@@ -64,8 +64,16 @@ manual de propósito (microfone só captura transmitindo).
   long-polling de reserva; heartbeat mantém quem está online.
 - **Mensagens de voz**: geral para a sala e privada central↔colaborador,
   online ou offline, com confirmação entregue/ouvida, cancelamento
-  enquanto ninguém ouviu, validade (`VOICE_MESSAGE_TTL_MS`, padrão 24 h)
-  e retenção do histórico configurável.
+  enquanto ninguém ouviu, validade do áudio (`VOICE_MESSAGE_TTL_MS`,
+  padrão 24 h) e retenção do histórico configurável.
+- **Mensagem atrasada x recado ao entrar (v1.2.0)**: normal não ouvida
+  só toca sozinha dentro da validade de autoplay
+  (`VOICE_MESSAGE_AUTOPLAY_TTL_MS`, padrão 2 h); depois sai da fila
+  daquele destinatário, aparece no resumo de expiradas ao entrar e
+  continua ouvível manualmente no histórico enquanto o áudio existir.
+  A central pode deixar **recado** (`?to=<nome>&recado=1`, botão
+  "Recado" por pessoa no web): não expira p/ autoplay, toca sozinho
+  quando o colaborador entrar — mesmo dias depois — até ser ouvido.
 - **Auditoria**: cada mensagem e cada transmissão ao vivo geram registro
   consultável pela central (quem, para quem, quando, duração, resultado),
   com exportação CSV. **Gravação do áudio desligada por padrão**

@@ -65,6 +65,12 @@
         <p id="voiceText"></p>
         <button id="playVoiceBtn" hidden>▶️ Ouvir mensagens</button>
       </div>
+      <p id="expiredSummary" class="expiredSummary" hidden></p>
+      <div id="recadoModeBox" hidden>
+        <span>📌 <strong>Recado ao entrar</strong> para <strong id="recadoModeName"></strong>
+          — grave e envie; toca sozinho quando a pessoa entrar, mesmo dias depois.</span>
+        <button id="recadoModeCancelBtn" type="button">Cancelar recado</button>
+      </div>
       <section id="messagePanel" hidden>
         <div class="sectionHead">
           <h2>Mensagens de voz</h2>
@@ -90,6 +96,8 @@
           <button id="cancelRecordBtn" hidden>Cancelar</button>
         </div>
         <p id="recordStatus" class="hint"></p>
+        <h3>Conhecidos (recado p/ quem está offline)</h3>
+        <ul id="knownNamesList"></ul>
         <details class="operatorHistory">
           <summary>Mensagens enviadas e auditoria</summary>
           <ul id="sentMessages"></ul>

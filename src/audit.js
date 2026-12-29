@@ -1,4 +1,8 @@
 // Auditoria de transmissões de voz (pedido da central):
+// - Eventos de mensagem (v1.2.0: expiração p/ autoplay por
+//   destinatário, recado criado/ouvido) também vão p/ o mesmo
+//   arquivo, com campo `type` próprio, e são filtrados fora da
+//   listagem/CSV de transmissões (ver listAudit).
 // - Cada transmissão ao vivo vira uma linha JSON em data/audit.jsonl
 //   (quem falou, quando, escopo, par no privado, duração, frames,
 //   bytes, ouvintes alcançados e resultado). Sem segredos, sem token.
@@ -72,11 +76,16 @@ function normalize(value) {
 // Filtros: from/to (ISO, sobre startedAt), person (nome parcial sem
 // acento/caixa, ou id exato — casa quem falou OU o par do privado),
 // limit. Retorna { total, transmissions } já ordenado (recente 1º).
+// Eventos de mensagem (type "message-expired"/"recado-created"/
+// "recado-played", v1.2.0) moram no mesmo arquivo, mas NÃO são
+// transmissões: ficam fora daqui e do CSV (o histórico de mensagens
+// é o GET /messages). Transmissão não tem `type` (ou é "transmission").
 function listAudit({ from, to, person, limit = 100 } = {}) {
   const fromMs = from ? Date.parse(from) : NaN;
   const toMs = to ? Date.parse(to) : NaN;
   const needle = person ? normalize(person) : "";
   const filtered = readAll().filter((e) => {
+    if (e.type && e.type !== "transmission") return false;
     const started = Date.parse(e.startedAt);
     if (Number.isFinite(fromMs) && started < fromMs) return false;
     if (Number.isFinite(toMs) && started > toMs) return false;
@@ -93,7 +102,9 @@ function listAudit({ from, to, person, limit = 100 } = {}) {
 }
 
 function getAudit(id) {
-  return readAll().find((e) => e.id === id) || null;
+  // Só transmissão (evento de mensagem não tem gravação p/ baixar).
+  return readAll().find((e) =>
+    e.id === id && (!e.type || e.type === "transmission")) || null;
 }
 
 function csvCell(value) {

@@ -1,6 +1,6 @@
 {
   "name": "sentinela-xp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Sentinela XP — backend novo do rádio PTT para equipes de segurança: cliente fino dirigido pelo servidor, mensagem de voz geral/privado como modo principal, chamadas em grupo e individual em qualquer modo, voz ao vivo opcional, auditoria, APIs versionadas para qualquer plataforma",
   "main": "src/server.js",
   "scripts": {

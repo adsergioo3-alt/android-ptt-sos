@@ -412,3 +412,45 @@ body.operator #callTalkBtn, body.operator #callLeaveBtn, body.operator #callEndB
 html[data-theme="dark"] #callParticipants li { background: #101a2b; border-color: var(--line); color: var(--ink); }
 html[data-theme="dark"] #callLeaveBtn { background: #202c40; color: var(--ink); }
 html[data-theme="dark"] #users button.callBtn { background: #102b25; color: #70e2b1; border-color: #246548; }
+
+/* Recado ao entrar + mensagens expiradas (v1.2.0): mesmo painel. */
+#expiredSummary {
+  border: 1px solid #fcd34d; background: #fffbeb; color: #92400e;
+  border-radius: 14px; padding: 9px 11px; margin: 0 0 12px;
+  font-size: 13.5px; font-weight: 700; line-height: 1.4; text-align: left;
+}
+#recadoModeBox {
+  border: 1px solid #c4b5fd; background: #f5f3ff; color: #5b21b6;
+  border-radius: 14px; padding: 9px 11px; margin: 0 0 12px;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; font-size: 13.5px; line-height: 1.4; text-align: left;
+}
+#recadoModeBox[hidden] { display: none; }
+#recadoModeCancelBtn {
+  background: #ede9fe; color: #5b21b6; border: 1px solid #c4b5fd;
+  padding: 7px 10px; font-size: 12.5px; font-weight: 800; white-space: nowrap;
+}
+#users button.recadoBtn, #knownNamesList button.recadoBtn {
+  background: #f5f3ff; color: #5b21b6; border: 1px solid #c4b5fd;
+}
+#knownNamesList { list-style: none; padding: 0; margin: 0 0 10px; display: grid; gap: 6px; }
+#knownNamesList li {
+  background: #fff; border: 1px solid var(--line); padding: 7px 9px;
+  border-radius: 12px; display: flex; align-items: center;
+  justify-content: space-between; gap: 8px; font-size: 13.5px;
+}
+#knownNamesList button { padding: 6px 9px; font-size: 12.5px; font-weight: 750; white-space: nowrap; }
+#messageList li.recado { border-color: #c4b5fd; box-shadow: inset 4px 0 0 #7c3aed; }
+#messageList li.expired { opacity: .72; border-style: dashed; }
+body.operator #knownNamesList { gap: 4px; }
+body.operator #knownNamesList li { padding: 4px 7px; border-radius: 9px; font-size: 12.5px; }
+body.operator #knownNamesList button { padding: 3px 7px; font-size: 11.5px; }
+html[data-theme="dark"] #expiredSummary { background: #2b2110; border-color: #7c5a20; color: #ffd08a; }
+html[data-theme="dark"] #recadoModeBox { background: #211a38; border-color: #5b4a8a; color: #d6bcfa; }
+html[data-theme="dark"] #recadoModeCancelBtn { background: #2d2350; color: #d6bcfa; border-color: #5b4a8a; }
+html[data-theme="dark"] #users button.recadoBtn,
+html[data-theme="dark"] #knownNamesList button.recadoBtn {
+  background: #211a38; color: #d6bcfa; border-color: #5b4a8a;
+}
+html[data-theme="dark"] #knownNamesList li { background: #101a2b; border-color: var(--line); color: var(--ink); }
+html[data-theme="dark"] #messageList li.recado { border-color: #5b4a8a; }

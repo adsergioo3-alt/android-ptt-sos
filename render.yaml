@@ -33,6 +33,11 @@ services:
         value: "2097152"
       - key: VOICE_MESSAGE_TTL_MS
         value: "86400000"
+      # Validade de autoplay da mensagem normal (padrão 2 h): passou
+      # sem ouvir, não toca sozinha p/ aquele destinatário (vira
+      # resumo de expiradas; recado ao entrar não tem essa validade).
+      - key: VOICE_MESSAGE_AUTOPLAY_TTL_MS
+        value: "7200000"
       # Retenção dos metadados/histórico após expirar (padrão 7 dias)
       # - key: VOICE_MESSAGE_RETENTION_MS
       #   value: "604800000"
