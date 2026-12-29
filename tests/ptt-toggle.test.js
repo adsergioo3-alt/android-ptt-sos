@@ -11,12 +11,12 @@ const app = fs.readFileSync(path.join(root, "public", "app.js"), "utf8");
 const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
 const css = fs.readFileSync(path.join(root, "public", "style.css"), "utf8");
 
-test("botão circular azul como o app, com estados verde/vermelho", () => {
+test("botão FALAR retangular azul no topo, com estados verde/vermelho", () => {
   assert.match(html, /id="pttBtn"[^>]*aria-pressed="false"/);
   assert.match(html, /id="pttLabel">TOQUE P\/ FALAR</);
   assert.match(html, /id="pttSub">um toque liga · outro desliga</);
   assert.match(html, /id="speakerBanner"/);
-  assert.match(css, /#pttBtn \{[^}]*width: 148px; height: 148px; border-radius: 50%;/s);
+  assert.match(css, /#pttBtn \{[^}]*width: 100%; min-height: 84px; border-radius: 16px;/s);
   assert.match(css, /#pttBtn\.transmitting/); // verde transmitindo
   assert.match(css, /#pttBtn\.recording/);    // vermelho gravando
   assert.match(app, /"FALANDO"/);

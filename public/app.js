@@ -1033,10 +1033,6 @@ function updateCallTalkUi(on, pending = false) {
   $("pttSub").textContent = pending ? "pedindo o canal"
     : on ? "toque p/ parar" : "na chamada · um toque liga, outro desliga";
   document.body.classList.toggle("transmitting", on);
-  const talkBtn = $("callTalkBtn");
-  talkBtn.classList.toggle("transmitting", on);
-  talkBtn.setAttribute("aria-pressed", on ? "true" : "false");
-  talkBtn.textContent = pending ? "⏳ Conectando…" : on ? "⏹️ Parar" : "🎙️ Falar";
   updateSpeakerBanner();
 }
 
@@ -1222,7 +1218,6 @@ $("groupCancelBtn").onclick = () => {
   renderCallPanel();
 };
 $("manageAddBtn").onclick = addSelectedParticipants;
-$("callTalkBtn").onclick = () => toggleTalk("botão da chamada");
 $("callLeaveBtn").onclick = async () => {
   if (!currentCall) return;
   logInfo("Saindo da chamada em grupo (ela continua para os outros).");
@@ -1808,7 +1803,7 @@ function showVersion(v) {
   $("versionFooter").textContent = `Sentinela PTT ${label}`;
   document.title = `Sentinela PTT ${label} — Sala Geral`;
 }
-// Mensagens x Participantes no mesmo espaço (como o app enxuto);
+// Mensagens x Participantes no mesmo espaço (botão Participantes);
 // no computador o CSS mostra as duas colunas.
 let roomView = "messages";
 function setRoomView(view) {
@@ -1816,15 +1811,17 @@ function setRoomView(view) {
   const live = communicationMode() === "live";
   $("messagePanel").hidden = live || roomView !== "messages";
   $("participantsPanel").hidden = !live && roomView !== "participants";
-  $("tabMessages").setAttribute("aria-selected", String(roomView === "messages" && !live));
-  $("tabParticipants").setAttribute("aria-selected", String(roomView === "participants" || live));
   $("participantsBtn").querySelector("span").textContent =
     roomView === "participants" && !live ? "Mensagens" : "Participantes";
 }
-$("tabMessages").onclick = () => setRoomView("messages");
-$("tabParticipants").onclick = () => setRoomView("participants");
 $("participantsBtn").onclick = () =>
   setRoomView(roomView === "participants" ? "messages" : "participants");
+// Recado (só central): leva aos conhecidos, inclusive offline.
+$("recadoBtn").onclick = () => {
+  setRoomView("participants");
+  $("operatorDetails").open = true;
+  $("knownNamesList").scrollIntoView({ behavior: "smooth", block: "nearest" });
+};
 // A tela segue o servidor: modo message = botão grava + painel de
 // mensagens; live = comportamento antigo; hybrid = PTT ao vivo +
 // painel com botão próprio de gravar.
@@ -2067,6 +2064,7 @@ function setupSession(joined) {
   // Quem entra na sala não entra em grupo existente; `call` só vem
   // se já for participante (ex.: reconexão). Aí entra ouvindo.
   if (joined.call) showCall(joined.call, { incoming: true });
+  $("recadoBtn").hidden = me.role !== "operator";
   if (me.role === "operator") {
     $("operatorBox").hidden = false;
     refreshSentMessages();
@@ -2090,6 +2088,7 @@ $("leaveBtn").onclick = async () => {
   users.clear();
   $("radioBox").hidden = true;
   $("joinBox").hidden = false;
+  $("recadoBtn").hidden = true;
   $("pttBtn").disabled = true;
   document.body.classList.remove("operator", "in-private");
   refreshJoinForm();

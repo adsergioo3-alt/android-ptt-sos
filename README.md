@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.3.4
+# Sentinela XP 📻 — v1.4.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
@@ -25,6 +25,15 @@ capacidades genéricas — gravar, tocar, listar, confirmar — e descobre
   comunicação são só backend.
 
 Contrato completo em [`docs/API.md`](docs/API.md).
+
+> **Web v1.4.0 — layout limpo:** botão **FALAR retangular grande no
+> topo** (largura total, estados gravando/falando/ouvindo claros),
+> faixa de estado fina, ações secundárias (Grupo, Mãos livres,
+> Participantes, Recado p/ central) numa linha discreta, mensagens e
+> participantes enxutos embaixo com 3 itens visíveis e rolagem
+> interna. Sem botões flutuantes, sem abas/selos duplicados. Pensado
+> p/ painel estreito (Conecta Hub) e tela larga (duas colunas).
+
 
 ## Modos de comunicação (`SENTINELA_MODE`)
 

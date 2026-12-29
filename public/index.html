@@ -9,13 +9,11 @@
 </head>
 <body>
   <main class="appShell">
-    <!-- LOGIN enxuto, como o app: ícone, título+versão, status do
-         servidor, papel, nome, chave/PIN quando exigidos, ENTRAR. -->
+    <!-- LOGIN limpo: marca, papel, nome, chave/PIN quando exigidos. -->
     <section id="joinBox">
       <div class="loginBrand">
         <div class="brandMark" aria-hidden="true">📻</div>
         <h1>Sentinela PTT <span id="versionBadge" class="versionBadge" title="Versão do Sentinela PTT">v…</span></h1>
-        <p class="loginSub">Rádio da equipe de segurança</p>
         <span class="serverPill" id="serverStatus"><span class="serverDot"></span><span id="serverStatusText">Conectando ao servidor…</span></span>
       </div>
       <div class="roleRow" role="radiogroup" aria-label="Tipo de entrada">
@@ -40,22 +38,37 @@
       </details>
     </section>
 
-    <!-- SALA PTT como o app -->
+    <!-- SALA: estado + FALAR retangular no topo, ações discretas,
+         mensagens/participantes embaixo. Sem flutuantes. -->
     <section id="radioBox" hidden>
-      <div class="roomScroll">
       <header class="roomHeader">
         <div class="roomTitle">
           <h1 id="room">Sala Geral</h1>
-          <p><span id="roomVersion" class="roomVersion">v…</span> · <span id="meLabel">—</span></p>
+          <p><span id="meLabel">—</span> · <span id="modePillText">Mensagens</span> · <span id="roomVersion" class="roomVersion">v…</span></p>
         </div>
-        <span class="livePill" id="modePill"><span></span><span id="modePillText">Mensagens</span></span>
         <button id="leaveBtn" class="leaveBtn" type="button" title="Sair da sala">Sair</button>
       </header>
 
-      <div class="statusCard">
-        <p id="speakerBanner" class="speakerBanner" aria-live="polite">🟢 Canal livre — pronto.</p>
-        <p id="status">Conectando…</p>
-      </div>
+      <p id="speakerBanner" class="speakerBanner" aria-live="polite">🟢 Canal livre — pronto.</p>
+      <p id="status" class="statusLine">Conectando…</p>
+
+      <section class="pttDock" aria-label="Controle de transmissão">
+        <button id="pttBtn" type="button" disabled aria-pressed="false">
+          <span class="pttIcon" aria-hidden="true">🎙️</span>
+          <span class="pttText">
+            <span id="pttLabel">TOQUE P/ FALAR</span>
+            <span id="pttSub">um toque liga · outro desliga</span>
+          </span>
+        </button>
+        <button id="cancelMessageBtn" type="button" hidden>Cancelar gravação</button>
+      </section>
+
+      <nav class="secondaryActions" aria-label="Ações da sala">
+        <button id="groupCallBtn" type="button">📞 <span>Grupo</span></button>
+        <button id="handsFreeBtn" type="button" aria-pressed="false">🎧 <span>Mãos livres</span></button>
+        <button id="participantsBtn" type="button">👥 <span>Participantes</span></button>
+        <button id="recadoBtn" type="button" hidden>📌 <span>Recado</span></button>
+      </nav>
 
       <div id="micNoticeBox" hidden role="status" aria-live="polite">
         <p id="micNoticeText"></p>
@@ -95,11 +108,10 @@
             <button id="manageAddBtn" type="button">Adicionar selecionados</button>
           </div>
           <div class="row callActions">
-            <button id="callTalkBtn" type="button" aria-pressed="false">🎙️ Falar</button>
-            <button id="callLeaveBtn" type="button" hidden>Sair</button>
-            <button id="callEndBtn" type="button" hidden>Encerrar</button>
+            <button id="callLeaveBtn" type="button" hidden>Sair da chamada</button>
+            <button id="callEndBtn" type="button" hidden>Encerrar chamada</button>
           </div>
-          <p class="hint" id="callHint">Você já está ouvindo. Um toque em Falar liga o microfone; outro toque para.</p>
+          <p class="hint" id="callHint">Você já está ouvindo. Use o botão FALAR no topo.</p>
         </div>
       </section>
 
@@ -114,15 +126,10 @@
         <button id="recadoModeCancelBtn" type="button">Cancelar recado</button>
       </div>
 
-      <div class="viewTabs" role="tablist" aria-label="Mensagens ou participantes">
-        <button id="tabMessages" type="button" role="tab" aria-selected="true">💬 Mensagens</button>
-        <button id="tabParticipants" type="button" role="tab" aria-selected="false">👥 Participantes</button>
-      </div>
-
       <div class="roomMain">
         <section id="messagePanel" hidden>
           <div class="sectionHead">
-            <h2>Mensagens de voz</h2>
+            <h2>Mensagens</h2>
             <span class="sectionNote" id="messageModeNote">um toque grava · outro envia</span>
           </div>
           <div class="destRow" role="radiogroup" aria-label="Destino da mensagem">
@@ -138,14 +145,14 @@
           <ul id="messageList"></ul>
         </section>
 
-        <section id="participantsPanel" class="usersCard" aria-labelledby="usersTitle" hidden>
+        <section id="participantsPanel" hidden>
           <div class="sectionHead">
-            <h2 id="usersTitle">Participantes</h2>
+            <h2>Participantes</h2>
             <span class="sectionNote">presença em tempo real</span>
           </div>
           <ul id="users"></ul>
           <section id="operatorBox" hidden>
-            <details class="operatorHistory">
+            <details class="operatorHistory" id="operatorDetails">
               <summary>Central: conhecidos, histórico e auditoria</summary>
               <h3>Mensagem de voz p/ colaborador</h3>
               <input id="voiceTo" type="text" placeholder="Nome do colaborador" maxlength="30" list="knownNames">
@@ -164,25 +171,6 @@
             </details>
           </section>
         </section>
-      </div>
-
-      </div>
-      <div class="bottomBar">
-      <nav class="secondaryActions" aria-label="Ações da sala">
-        <button id="groupCallBtn" type="button">📞<span>Grupo</span></button>
-        <button id="handsFreeBtn" type="button" aria-pressed="false">🎧<span>Mãos livres</span></button>
-        <button id="participantsBtn" type="button">👥<span>Participantes</span></button>
-      </nav>
-
-      <section class="pttDock" aria-label="Controle de transmissão">
-        <button id="pttBtn" type="button" disabled aria-pressed="false">
-          <span class="pttIcon" aria-hidden="true">🎙️</span>
-          <span id="pttLabel">TOQUE P/ FALAR</span>
-          <span id="pttSub">um toque liga · outro desliga</span>
-        </button>
-        <button id="cancelMessageBtn" type="button" hidden>Cancelar gravação</button>
-        <p class="hint" id="pttHint">Toque para falar · toque novamente para parar</p>
-      </section>
       </div>
     </section>
     <footer id="versionFooter" class="hint">Sentinela PTT</footer>

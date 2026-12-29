@@ -144,7 +144,7 @@ const pcmFrame = () => {
 
 test("config v1.3.0: features/guidance novas e busy sem revelar participantes", async () => {
   const { json } = await call("/config");
-  assert.equal(json.version, "1.3.4");
+  assert.equal(json.version, "1.4.0");
   assert.equal(json.protocolVersion, 2);
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
@@ -557,14 +557,14 @@ test("recado p/ central ocupada represado e entregue ao sair", async () => {
   await leaveAll([op, a, c]);
 });
 
-test("web com cara de app: login, sala, seleção, ocupado, mãos livres", () => {
+test("web limpa: login, sala, seleção, ocupado, mãos livres", () => {
   const root = path.join(__dirname, "..");
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   const app = fs.readFileSync(path.join(root, "public", "app.js"), "utf8");
   const css = fs.readFileSync(path.join(root, "public", "style.css"), "utf8");
   for (const id of ["joinBox", "serverStatus", "serverStatusText", "joinBtn",
       "room", "roomVersion", "meLabel", "leaveBtn", "speakerBanner",
-      "tabMessages", "tabParticipants", "messagePanel", "participantsPanel",
+      "messagePanel", "participantsPanel", "recadoBtn",
       "groupCallBtn", "handsFreeBtn", "participantsBtn", "pttBtn",
       "groupSelectBox", "groupSelectList", "groupConfirmBtn",
       "manageBox", "manageList", "manageAddBtn",
@@ -575,7 +575,7 @@ test("web com cara de app: login, sala, seleção, ocupado, mãos livres", () =>
   assert.match(css, /--bg: #0a1628/);          // azul-marinho
   assert.match(css, /--orange: #f97316/);      // laranja destaque
   assert.match(css, /--green: #22c55e/);       // verde livre
-  assert.match(css, /#pttBtn \{[^}]*border-radius: 50%/s); // PTT circular azul
+  assert.match(css, /#pttBtn \{[^}]*width: 100%;[^}]*border-radius: 16px;/s); // FALAR retangular no topo
   assert.match(css, /@media \(min-width: 980px\)/);        // desktop 2 colunas
   assert.match(app, /ENTRAR COMO CENTRAL/);
   assert.match(app, /function startGroupCall\(\)/);
