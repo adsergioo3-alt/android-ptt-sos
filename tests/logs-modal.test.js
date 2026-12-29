@@ -10,11 +10,11 @@ const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"),
 const app = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf8");
 const css = fs.readFileSync(path.join(__dirname, "..", "public", "style.css"), "utf8");
 
-test("botão Logs sempre visível e modal com copiar/baixar/limpar", () => {
+test("botão Logs discreto (servidor recolhido) e modal copiar/baixar/limpar", () => {
   for (const id of ["logsBtn", "logsOverlay", "logsModal", "logsView",
     "logsCloseBtn", "logsCopyBtn", "logsDownloadBtn", "logsClearBtn", "logsAutoScroll"])
     assert.match(html, new RegExp(`id="${id}"`), id);
-  assert.match(css, /#logsBtn \{ position: fixed/); // sempre visível
+  assert.match(html, /class="serverDetails"/); // servidor discreto/recolhido
   assert.match(app, /"Escape"/);                     // fecha no Esc
   assert.match(app, /e\.target === \$\("logsOverlay"\)/); // fecha clicando fora
   assert.match(app, /navigator\.clipboard\.writeText/);

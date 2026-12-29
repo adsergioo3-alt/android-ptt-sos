@@ -1,4 +1,5 @@
-// Cliente de referência Sentinela XP v1.2.0: modo dirigido pelo
+// Cliente web Sentinela XP v1.3.0, com a cara do app Android
+// (login enxuto, sala PTT, mensagens/participantes): modo dirigido pelo
 // servidor (GET /config + snapshot do /join). No modo "message"
 // (padrão) o botão principal grava mensagem de voz por toque
 // alternado (geral ou privado central<->colaborador), as mensagens
@@ -11,12 +12,20 @@
 // e decide quem ouve (geral ou par do privado) — o cliente só envia
 // áudio enquanto transmite e toca o que recebe, automaticamente.
 //
-// Mensagem atrasada x recado (v1.2.0): normal velha não toca sozinha
-// (o servidor já filtra a fila; aqui só mostramos o resumo discreto
-// de expiradas e a marca na lista, ouvível manualmente). A central
-// arma "Recado" por pessoa (participante ou conhecido/offline): o
-// próximo envio vai como recado ao entrar, com destaque p/ quem
-// recebe ("Recado da Central") e autoplay mesmo dias depois.
+// Mensagem atrasada x recado: normal velha não toca sozinha (o
+// servidor filtra a fila; aqui o resumo discreto de expiradas e a
+// marca na lista, ouvível manualmente). Recado ao entrar (central)
+// e recado ao ocupado (qualquer um p/ pessoa ocupada nomeada,
+// represado até sair da chamada) vão com recado=1 no próximo envio.
+//
+// Grupo selecionável/ocupado/interrupção (v1.3.0): botão Grupo abre
+// seleção (todos marcados, selo Ocupado; central é avisada de que
+// interrompe ocupados selecionados); starter/central gerencia
+// participantes durante o grupo; ocupado mostra Ocupado; colaborador
+// chamando ocupado vê a opção de recado; central escolhe Entrar na
+// chamada / Puxar urgente / Recado; call-waiting é discreto e
+// call-interrupted é claro. Mãos livres (VOX) web: monitora o nível
+// do microfone e fala sozinho dentro de chamada/ao vivo.
 //
 // Chamadas em grupo e individual (v1.1.0, qualquer modo, inclusive
 // message sem central) + chamada privada antiga da central:
@@ -194,8 +203,8 @@ async function get(path) {
   });
 }
 
-const STATUS_LABEL = { online: "🟢 livre", speaking: "🎙️ falando",
-  private: "🔒 em chamada", group: "📞 em grupo" };
+const STATUS_LABEL = { online: "Disponível", speaking: "Falando",
+  private: "Ocupado", group: "Em chamada" };
 
 function updateSpeakerBanner() {
   const banner = $("speakerBanner");
@@ -205,9 +214,9 @@ function updateSpeakerBanner() {
     banner.classList.toggle("active", Boolean(callSpeaker));
     banner.classList.toggle("mine", callSpeaker === me.userId);
     if (!callSpeaker)
-      banner.textContent = `🎧 Na ${label} — ouvindo; toque em Falar para falar.`;
+      banner.textContent = `📞 Em ${label} — ouvindo; toque p/ falar.`;
     else if (callSpeaker === me.userId)
-      banner.textContent = "🔴 Você está falando na chamada — toque em Parar.";
+      banner.textContent = "🟢 Você está falando na chamada — toque p/ parar.";
     else {
       const name = currentCall.participants.find((u) => u.id === callSpeaker)?.name ||
         users.get(callSpeaker)?.name || "Alguém";
@@ -219,21 +228,32 @@ function updateSpeakerBanner() {
     banner.classList.toggle("active", messageRecording);
     banner.classList.toggle("mine", messageRecording);
     banner.textContent = messageRecording
-      ? "🔴 Gravando mensagem — toque no botão para parar e enviar."
-      : "🎙️ Modo mensagem de voz — toque para gravar; as que chegarem tocam sozinhas.";
+      ? "🔴 Gravando mensagem — toque no botão p/ parar e enviar."
+      : "🟢 Canal livre — pronto. Mensagens que chegarem tocam sozinhas.";
     return;
   }
   const activeId = speaker;
   banner.classList.toggle("active", Boolean(activeId));
   banner.classList.toggle("mine", activeId === me.userId);
   if (!activeId) {
-    banner.textContent = "🎧 Canal livre — ninguém transmitindo.";
+    banner.textContent = "🟢 Canal livre — pronto.";
   } else if (activeId === me.userId) {
-    banner.textContent = "🔴 Você está transmitindo — toque no botão para parar.";
+    banner.textContent = "🟢 Você está transmitindo — toque p/ parar.";
   } else {
     const name = users.get(activeId)?.name || "Alguém";
     banner.textContent = `🔊 ${name} está falando.`;
   }
+}
+
+function avatarEl(user) {
+  const el = document.createElement("span");
+  el.className = "avatar" + (user.role === "operator" ? " operator" : "");
+  el.textContent = (user.name || "?").trim().charAt(0).toUpperCase() || "?";
+  el.setAttribute("aria-hidden", "true");
+  return el;
+}
+function isBusyUser(u) {
+  return !!(u.busy || u.status === "private" || u.status === "group");
 }
 
 function renderUsers() {
@@ -243,33 +263,51 @@ function renderUsers() {
   ul.innerHTML = "";
   for (const u of users.values()) {
     const li = document.createElement("li");
-    const inCall = currentCall?.participants.some((x) => x.id === u.id);
-    const status = currentCall && inCall && u.id === callSpeaker ? "speaking"
-      : u.id === speaker && u.status !== "private" && u.status !== "group" ? "speaking"
-      : u.status;
-    if (status === "speaking") li.className = "speaking";
-    if (status === "private") li.className = "private";
-    if (status === "group") li.className = "group";
-    const left = document.createElement("span");
-    left.textContent = (u.role === "operator" ? "🎧 " : "") +
-      (u.id === me.userId ? u.name + " (você)" : u.name);
-    const badge = document.createElement("span");
-    badge.className = "badge";
-    badge.textContent = STATUS_LABEL[status] || status;
-    li.append(left, badge);
-    // Chamada individual por pessoa: qualquer par (sem central
-    // também), se o servidor ligar as chamadas e eu estiver livre.
-    if (callsEnabled() && !currentCall && u.id !== me.userId &&
-        u.status !== "private" && u.status !== "group") {
-      const btn = document.createElement("button");
-      btn.className = "callBtn";
-      btn.textContent = "📞 Chamar";
-      btn.title = "Chamada individual com " + u.name;
-      btn.onclick = () => startIndividualCall(u.id);
-      li.appendChild(btn);
+    const inMyCall = currentCall?.participants.some((x) => x.id === u.id);
+    const busy = isBusyUser(u);
+    const speaking = (currentCall && inMyCall && u.id === callSpeaker) ||
+      (u.id === speaker && !busy);
+    if (speaking) li.className = "speaking";
+    else if (busy && !inMyCall) li.className = "busy";
+    li.appendChild(avatarEl(u));
+    const main = document.createElement("span");
+    main.className = "userMain";
+    const nameRow = document.createElement("span");
+    nameRow.className = "userName";
+    nameRow.textContent = u.id === me.userId ? u.name + " (você)" : u.name;
+    if (u.role === "operator") {
+      const seal = document.createElement("span");
+      seal.className = "centralSeal";
+      seal.textContent = "CENTRAL";
+      nameRow.appendChild(seal);
     }
-    // Central: mensagem de voz gravada para qualquer colaborador
-    // (online ou depois, offline).
+    const statusEl = document.createElement("span");
+    statusEl.className = "userStatus";
+    const statusText = speaking ? "🎙️ Falando"
+      : inMyCall ? "📞 Em chamada"
+      : busy ? "🔴 Ocupado"
+      : "🟢 Disponível";
+    statusEl.textContent = statusText +
+      (u.audioReady ? " · áudio pronto" : "");
+    main.append(nameRow, document.createElement("br"), statusEl);
+    li.appendChild(main);
+    const actions = document.createElement("span");
+    actions.className = "userActions";
+    // Chamada individual (Privado): qualquer par. Ocupado continua
+    // chamável: colaborador recebe ocupado+recado; central escolhe
+    // entrar/puxar/recado. Central em chamada também pode interromper.
+    if (callsEnabled() && u.id !== me.userId &&
+        (!currentCall || (me.role === "operator" && busy))) {
+      const btn = document.createElement("button");
+      btn.className = "callBtn" + (busy && !inMyCall ? " busyCall" : "");
+      btn.textContent = "📞 Privado";
+      btn.title = busy && !inMyCall
+        ? u.name + " está ocupado(a)"
+        : "Chamada individual com " + u.name;
+      btn.onclick = () => startIndividualCall(u.id);
+      actions.appendChild(btn);
+    }
+    // Central: mensagem de voz gravada para qualquer colaborador.
     if (me.role === "operator" && u.role === "collaborator" && !currentCall) {
       const voiceBtn = document.createElement("button");
       voiceBtn.className = "voiceBtn";
@@ -280,20 +318,29 @@ function renderUsers() {
         $("voiceTo").value = u.name;
         $("messageTo").value = u.name;
         selectMessageDestination("private");
+        setRoomView("messages");
         toggleRecording();
       };
-      li.appendChild(voiceBtn);
-      // Recado ao entrar: arma o próximo envio (não grava na hora);
-      // indicação visual + cancelar ficam no recadoModeBox.
+      actions.appendChild(voiceBtn);
+    }
+    // Recado: central p/ colaborador (ao entrar) e qualquer um p/
+    // pessoa ocupada (represado até sair da chamada).
+    if (!currentCall && u.id !== me.userId &&
+        ((me.role === "operator" && u.role === "collaborator") || busy)) {
       const recadoBtn = document.createElement("button");
       recadoBtn.className = "recadoBtn";
       recadoBtn.textContent = "📌 Recado";
-      recadoBtn.title = "Deixar recado que toca quando " + u.name + " entrar";
+      recadoBtn.title = busy
+        ? "Deixar recado p/ " + u.name + " (toca ao sair da chamada)"
+        : "Deixar recado que toca quando " + u.name + " entrar";
       recadoBtn.onclick = () => armRecado(u.name);
-      li.appendChild(recadoBtn);
+      actions.appendChild(recadoBtn);
     }
+    if (actions.children.length) li.appendChild(actions);
     ul.appendChild(li);
   }
+  if (!ul.children.length)
+    ul.innerHTML = "<li>Ninguém na sala ainda.</li>";
 }
 
 function ensureAudioCtx() {
@@ -653,14 +700,14 @@ function stopMicStream(stream, reason) {
 
 function destinationLabel() {
   const dest = selectedMessageDestination();
-  if (dest.recado) return `recado p/ ${dest.label} (toca ao entrar)`;
+  if (dest.recado) return `recado p/ ${dest.label}`;
   return dest.scope === "general" ? "Geral" : dest.label;
 }
 // Botão principal no modo message: gravar por toque alternado.
 function updateMessageButton() {
   const btn = $("pttBtn");
-  btn.classList.toggle("transmitting", messageRecording);
-  btn.classList.remove("pending");
+  btn.classList.toggle("recording", messageRecording);
+  btn.classList.remove("transmitting", "pending");
   btn.setAttribute("aria-pressed", messageRecording ? "true" : "false");
   btn.setAttribute("aria-label", messageRecording
     ? "Gravando mensagem. Toque para parar e enviar"
@@ -668,10 +715,10 @@ function updateMessageButton() {
   const sec = messageRecording
     ? Math.floor((Date.now() - recordStartedAt) / 1000) : 0;
   $("pttLabel").textContent = messageRecording
-    ? `Gravando ${sec}s` : "Toque para gravar";
+    ? `GRAVANDO ${sec}s` : "TOQUE P/ FALAR";
   $("pttSub").textContent = messageRecording
-    ? "toque para parar e enviar"
-    : `mensagem para ${destinationLabel()} · um toque grava, outro envia`;
+    ? "toque p/ parar e enviar"
+    : `mensagem p/ ${destinationLabel()}`;
   $("cancelMessageBtn").hidden = !messageRecording;
   updateSpeakerBanner();
 }
@@ -681,17 +728,18 @@ function updatePttUi(on, pending = false) {
   if (messageMode() && me) { updateMessageButton(); return; }
   const btn = $("pttBtn");
   btn.classList.toggle("transmitting", on);
+  btn.classList.remove("recording");
   btn.classList.toggle("pending", pending);
   btn.setAttribute("aria-pressed", on ? "true" : "false");
   btn.setAttribute("aria-label", on
     ? "Transmitindo. Toque para parar de transmitir"
     : "Toque para falar");
   $("pttLabel").textContent = pending
-    ? "Conectando…"
-    : on ? "Transmitindo" : "Toque para falar";
+    ? "CONECTANDO…"
+    : on ? "FALANDO" : "TOQUE P/ FALAR";
   $("pttSub").textContent = pending
     ? "pedindo o canal"
-    : on ? "toque para parar" : "um toque liga · outro desliga";
+    : on ? "toque p/ parar" : "canal geral · um toque liga, outro desliga";
   document.body.classList.toggle("transmitting", on);
   updateSpeakerBanner();
 }
@@ -771,15 +819,66 @@ function syncLegacyPrivateAlias() {
   privateSpeaker = privateCall ? callSpeaker : null;
 }
 
+let groupSelectOpen = false;
+const groupChecked = new Set();  // ids marcados na seleção do grupo
+const manageChecked = new Set(); // ids marcados p/ adicionar ao grupo
+
+function canManageCurrentCall() {
+  return !!currentCall && currentCall.type === "group" &&
+    (me.role === "operator" || currentCall.startedBy.id === me.userId);
+}
+
+function renderSelectList(ul, candidates, checkedSet, onChange) {
+  ul.innerHTML = "";
+  for (const u of candidates) {
+    const li = document.createElement("li");
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = checkedSet.has(u.id);
+    checkbox.onchange = () => {
+      if (checkbox.checked) checkedSet.add(u.id);
+      else checkedSet.delete(u.id);
+      onChange();
+    };
+    const name = document.createElement("span");
+    name.textContent = (u.role === "operator" ? "🎧 " : "") + u.name;
+    label.append(checkbox, name);
+    const seal = document.createElement("span");
+    const busy = isBusyUser(u);
+    seal.className = busy ? "busySeal" : "freeSeal";
+    seal.textContent = busy ? "🔴 Ocupado" : "🟢 Livre";
+    li.append(label, seal);
+    ul.appendChild(li);
+  }
+  if (!candidates.length)
+    ul.innerHTML = "<li>Ninguém mais na sala.</li>";
+}
+
+function groupSelectHintText(checkedSet) {
+  const busyChecked = [...users.values()]
+    .filter((u) => checkedSet.has(u.id) && isBusyUser(u));
+  if (!busyChecked.length)
+    return "Só quem estiver marcado entra no grupo. Você entra sempre.";
+  return me.role === "operator"
+    ? `⚠️ Central: ${busyChecked.map((u) => u.name).join(", ")} está(ão) ` +
+      "ocupado(s) e será(ão) interrompido(s) e puxado(s) para o grupo."
+    : `🔴 ${busyChecked.map((u) => u.name).join(", ")} está(ão) ocupado(s): ` +
+      "não entra(m) agora e recebe(m) aviso discreto de que você chamou.";
+}
+
 function renderCallPanel() {
   const panel = $("callPanel");
-  panel.hidden = !me || !callsEnabled();
-  const groupActiveElsewhere = !currentCall &&
-    [...users.values()].some((u) => u.status === "group");
   const groupBtn = $("groupCallBtn");
-  groupBtn.textContent = groupActiveElsewhere
-    ? "📞 Entrar na chamada em grupo" : "📞 Chamada em grupo";
-  groupBtn.disabled = !!currentCall;
+  groupBtn.disabled = !me || !callsEnabled() || !!currentCall;
+  panel.hidden = !me || !callsEnabled() || (!currentCall && !groupSelectOpen);
+  $("groupSelectBox").hidden = !groupSelectOpen || !!currentCall;
+  if (groupSelectOpen && !currentCall) {
+    const candidates = [...users.values()].filter((u) => u.id !== me.userId);
+    renderSelectList($("groupSelectList"), candidates, groupChecked,
+      () => { $("groupSelectHint").textContent = groupSelectHintText(groupChecked); });
+    $("groupSelectHint").textContent = groupSelectHintText(groupChecked);
+  }
   $("callBox").hidden = !currentCall;
   if (!currentCall) return;
   const group = currentCall.type === "group";
@@ -787,21 +886,44 @@ function renderCallPanel() {
   $("callText").textContent = group
     ? `📞 Chamada em grupo (${currentCall.participants.length} na chamada, iniciada por ${currentCall.startedBy.name})`
     : `📞 Chamada individual com ${others[0]?.name || "…"} (iniciada por ${currentCall.startedBy.name})`;
+  const canManage = canManageCurrentCall();
   const ul = $("callParticipants");
   ul.innerHTML = "";
   for (const u of currentCall.participants) {
     const li = document.createElement("li");
     if (u.id === callSpeaker) li.className = "speaking";
+    li.appendChild(avatarEl(u));
     const left = document.createElement("span");
-    left.textContent = (u.role === "operator" ? "🎧 " : "") +
-      (u.id === me.userId ? u.name + " (você)" : u.name) +
+    left.textContent = (u.id === me.userId ? u.name + " (você)" : u.name) +
       (u.id === currentCall.startedBy.id ? " · iniciou" : "");
     const badge = document.createElement("span");
     badge.className = "badge" + (u.audioReady ? "" : " notReady");
     badge.textContent = u.id === callSpeaker ? "🎙️ falando"
       : u.audioReady ? "✅ áudio pronto" : "⚠️ sem áudio pronto";
     li.append(left, badge);
+    if (canManage && u.id !== me.userId) {
+      const removeBtn = document.createElement("button");
+      removeBtn.textContent = "Remover";
+      removeBtn.title = "Remover " + u.name + " do grupo";
+      removeBtn.onclick = () => removeParticipant(u.id);
+      li.appendChild(removeBtn);
+    }
     ul.appendChild(li);
+  }
+  // Gerenciar: adicionar quem está fora (livre entra ouvindo;
+  // ocupado: colaborador recebe aviso, central puxa/interrompe).
+  $("manageBox").hidden = !canManage;
+  if (canManage) {
+    const inCall = new Set(currentCall.participants.map((u) => u.id));
+    const candidates = [...users.values()].filter((u) => !inCall.has(u.id));
+    for (const id of [...manageChecked])
+      if (!candidates.some((u) => u.id === id)) manageChecked.delete(id);
+    renderSelectList($("manageList"), candidates, manageChecked,
+      () => { $("manageHint").textContent = groupSelectHintText(manageChecked); });
+    $("manageHint").textContent = candidates.length
+      ? groupSelectHintText(manageChecked)
+      : "Todos na sala já estão no grupo.";
+    $("manageAddBtn").disabled = !manageChecked.size;
   }
   // Encerrar p/ todos: iniciador ou central; participante comum do
   // grupo só sai. Individual: qualquer um dos dois encerra.
@@ -812,16 +934,45 @@ function renderCallPanel() {
   updateCallTalkUi(pttOn || transmitting);
 }
 
+// Aviso de chamada na sala (ocupado/aguardando/interrompida), com
+// ações opcionais. Discreto = call-waiting; claro = interrupção.
+function showCallNotice(text, actions = [], { discreet = false } = {}) {
+  const box = $("callNoticeBox");
+  box.hidden = false;
+  box.classList.toggle("discreet", discreet);
+  $("callNoticeText").textContent = text;
+  const row = $("callNoticeActions");
+  row.innerHTML = "";
+  for (const action of actions) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = action.label;
+    if (action.secondary) btn.className = "secondary";
+    btn.onclick = () => { if (!action.keepOpen) hideCallNotice(); action.fn(); };
+    row.appendChild(btn);
+  }
+  if (!actions.length) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "secondary";
+    btn.textContent = "Fechar";
+    btn.onclick = hideCallNotice;
+    row.appendChild(btn);
+  }
+}
+function hideCallNotice() { $("callNoticeBox").hidden = true; }
+
 function updateCallTalkUi(on, pending = false) {
   const btn = $("pttBtn");
   btn.classList.toggle("transmitting", on);
+  btn.classList.remove("recording");
   btn.classList.toggle("pending", pending);
   btn.setAttribute("aria-pressed", on ? "true" : "false");
   btn.setAttribute("aria-label", on
     ? "Falando na chamada. Toque para parar" : "Toque para falar na chamada");
-  $("pttLabel").textContent = pending ? "Conectando…" : on ? "Parar" : "Falar";
+  $("pttLabel").textContent = pending ? "CONECTANDO…" : on ? "FALANDO" : "TOQUE P/ FALAR";
   $("pttSub").textContent = pending ? "pedindo o canal"
-    : on ? "toque para parar" : "na chamada · um toque liga, outro desliga";
+    : on ? "toque p/ parar" : "na chamada · um toque liga, outro desliga";
   document.body.classList.toggle("transmitting", on);
   const talkBtn = $("callTalkBtn");
   talkBtn.classList.toggle("transmitting", on);
@@ -835,6 +986,7 @@ function showCall(call, { incoming = false } = {}) {
   currentCall = call;
   callSpeaker = call.speaker || null;
   syncLegacyPrivateAlias();
+  groupSelectOpen = false;
   if (isNew) {
     if (recorder?.state === "recording") cancelRecording();
     resetPttToggle("chamada iniciada"); // mic mudo por padrão
@@ -844,7 +996,7 @@ function showCall(call, { incoming = false } = {}) {
       `participantes: ${names}. Entrando ouvindo automaticamente.`);
     document.body.classList.add("in-private");
     $("status").textContent =
-      "Você já está ouvindo a chamada. Toque em Falar só quando for falar.";
+      "Você já está ouvindo a chamada. Toque p/ falar só quando for falar.";
     if (announcedCallId !== call.id) {
       announcedCallId = call.id;
       if (incoming) beep();
@@ -860,50 +1012,142 @@ function showCall(call, { incoming = false } = {}) {
 
 function hideCall(reason) {
   if (!currentCall) return;
+  const interrupted = reason === "interrupted";
   logInfo(`Chamada encerrada (${reason || "normal"}). ` +
-    (messageMode() ? "Voltou ao modo mensagem." : "Voltou ao canal geral."));
+    (interrupted ? "Entrando em outra chamada (interrupção da central)."
+      : messageMode() ? "Voltou ao modo mensagem." : "Voltou ao canal geral."));
   currentCall = null;
   callSpeaker = null;
   announcedCallId = null;
+  manageChecked.clear();
   syncLegacyPrivateAlias();
   resetPttToggle("chamada encerrada");
   document.body.classList.remove("in-private");
   $("privateBox").hidden = true;
   $("status").textContent = reason === "timeout"
     ? "Chamada encerrada por inatividade."
-    : messageMode()
-      ? "Chamada encerrada. Voltou ao modo mensagem de voz. 🎙️"
-      : "Chamada encerrada. Você voltou ao canal geral. 🎧";
-  if (messageMode()) disconnectAudio(); // volta ao modo mensagem
+    : reason === "removed"
+      ? "Você foi removido(a) da chamada em grupo."
+      : interrupted
+        ? "A central interrompeu esta chamada."
+        : messageMode()
+          ? "Chamada encerrada. Voltou ao modo mensagem de voz. 🎙️"
+          : "Chamada encerrada. Você voltou ao canal geral. 🎧";
+  if (messageMode() && !interrupted) disconnectAudio();
   updatePttUi(false);
-  beep([660]);
+  if (!interrupted) beep([660]);
   renderCallPanel();
   renderUsers();
-  playVoiceQueue(); // mensagens aguardando tocam ao sair da chamada
+  // Recado represado/pendentes tocam ao sair — menos quando está
+  // sendo puxado p/ outra chamada (continua ocupado).
+  if (!interrupted) { stopHandsFree("chamada encerrada"); playVoiceQueue(); }
 }
 
-async function startGroupCall() {
-  logInfo("Chamada em grupo: pedindo ao servidor…");
+// Botão Grupo abre a seleção (todos marcados por padrão).
+function startGroupCall() {
+  if (!me || currentCall) return;
+  groupChecked.clear();
+  for (const u of users.values())
+    if (u.id !== me.userId) groupChecked.add(u.id);
+  groupSelectOpen = true;
+  hideCallNotice();
+  renderCallPanel();
+  $("groupSelectBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  logInfo("Chamada em grupo: seleção de participantes aberta (todos marcados).");
+}
+async function confirmGroupCall() {
+  const participantIds = [...groupChecked];
+  logInfo(`Chamada em grupo: chamando ${participantIds.length} selecionado(s)…`);
   connectAudioSoon();
-  const r = await post("/api/v1/calls/group");
+  const r = await post("/api/v1/calls/group", { participantIds });
   if (r.error) {
     logWarn(`Chamada em grupo recusada: ${r.error.code || r.error.message}`);
     if (messageMode() && !currentCall) disconnectAudio();
     return alert(r.error.message);
   }
+  groupSelectOpen = false;
   if (!currentCall || currentCall.id !== r.call.id) showCall(r.call);
   else { currentCall = r.call; renderCallPanel(); }
+  if (r.busyParticipants?.length)
+    showCallNotice(
+      `🔴 Ocupado(s), não entrou(aram) no grupo: ` +
+      `${r.busyParticipants.map((u) => u.name).join(", ")}. ` +
+      "Recebeu(ram) aviso discreto; dá p/ deixar recado depois da chamada.");
+  if (r.interruptedParticipants?.length)
+    logInfo(`Central puxou ocupado(s) p/ o grupo: ` +
+      r.interruptedParticipants.map((u) => u.name).join(", ") + ".");
 }
-async function startIndividualCall(toId) {
-  logInfo(`Chamada individual: chamando ${userLabel(toId)}…`);
+
+async function startIndividualCall(toId, { urgent = false, choiceMade = false } = {}) {
+  const target = users.get(toId);
+  // Central chamando ocupado escolhe: entrar, puxar urgente ou recado.
+  if (me.role === "operator" && target && isBusyUser(target) &&
+      !choiceMade && !currentCall?.participants.some((u) => u.id === toId)) {
+    showCallNotice(`🔴 ${target.name} está ocupado(a) em outra chamada. ` +
+      "Como central, você pode interromper:", [
+      { label: "Entrar na chamada",
+        fn: () => startIndividualCall(toId, { choiceMade: true }) },
+      { label: "Puxar urgente",
+        fn: () => startIndividualCall(toId, { urgent: true, choiceMade: true }) },
+      { label: "📌 Recado", secondary: true, fn: () => armRecado(target.name) },
+      { label: "Cancelar", secondary: true, fn: () => {} },
+    ]);
+    return;
+  }
+  logInfo(`Chamada individual: chamando ${userLabel(toId)}` +
+    (urgent ? " (urgente: central puxa o alvo)" : "") + "…");
   connectAudioSoon();
-  const r = await post("/api/v1/calls/individual", { toId });
+  const r = await post("/api/v1/calls/individual",
+    urgent ? { toId, urgent: true } : { toId });
   if (r.error) {
     logWarn(`Chamada individual recusada: ${r.error.code || r.error.message}`);
     if (messageMode() && !currentCall) disconnectAudio();
+    if (r.error.code === "target_busy") {
+      const name = r.target?.name || r.error.target?.name || target?.name || "A pessoa";
+      showCallNotice(`🔴 ${name} está ocupado(a) em outra chamada. ` +
+        "Ele(a) recebeu um aviso discreto de que você chamou.", [
+        { label: "📌 Deixar recado", fn: () => armRecado(name) },
+        { label: "Fechar", secondary: true, fn: () => {} },
+      ]);
+      return;
+    }
     return alert(r.error.message);
   }
+  hideCallNotice();
   if (!currentCall || currentCall.id !== r.call.id) showCall(r.call);
+  else { currentCall = r.call; renderCallPanel(); renderUsers(); }
+  if (r.interrupted)
+    logInfo(`Central interrompeu a chamada (${r.mode}).`);
+}
+
+async function removeParticipant(userId) {
+  if (!currentCall) return;
+  logInfo(`Removendo ${userLabel(userId)} do grupo…`);
+  const r = await post(`/api/v1/calls/${currentCall.id}/participants`,
+    { removeIds: [userId] });
+  if (r.error) return alert(r.error.message);
+  currentCall = r.call;
+  renderCallPanel();
+  renderUsers();
+}
+async function addSelectedParticipants() {
+  if (!currentCall || !manageChecked.size) return;
+  const addIds = [...manageChecked];
+  logInfo(`Adicionando ao grupo: ${addIds.map(userLabel).join(", ")}…`);
+  connectAudioSoon();
+  const r = await post(`/api/v1/calls/${currentCall.id}/participants`, { addIds });
+  if (r.error) return alert(r.error.message);
+  manageChecked.clear();
+  currentCall = r.call;
+  renderCallPanel();
+  renderUsers();
+  if (r.busyParticipants?.length)
+    showCallNotice(`🔴 Ocupado(s), não entrou(aram): ` +
+      `${r.busyParticipants.map((u) => u.name).join(", ")}. ` +
+      "Recebeu(ram) aviso discreto de chamada em espera.");
+  if (r.interruptedParticipants?.length)
+    logInfo(`Central puxou ocupado(s) p/ o grupo: ` +
+      r.interruptedParticipants.map((u) => u.name).join(", ") + ".");
 }
 // Abre o canal já no clique (prontidão chega junto com a chamada);
 // showCall chama connectAudio de novo, sem duplicar.
@@ -912,6 +1156,13 @@ function connectAudioSoon() {
 }
 
 $("groupCallBtn").onclick = startGroupCall;
+$("groupConfirmBtn").onclick = confirmGroupCall;
+$("groupCancelBtn").onclick = () => {
+  groupSelectOpen = false;
+  if (messageMode() && !currentCall) disconnectAudio();
+  renderCallPanel();
+};
+$("manageAddBtn").onclick = addSelectedParticipants;
 $("callTalkBtn").onclick = () => toggleTalk("botão da chamada");
 $("callLeaveBtn").onclick = async () => {
   if (!currentCall) return;
@@ -942,24 +1193,29 @@ const voiceSeen = new Set();
 let voicePlaying = false;
 
 function messageScopeLabel(m) {
-  if (m.recado || m.kind === "recado") return "📌 recado da central";
+  if (m.recado || m.kind === "recado")
+    return m.sender?.role === "operator"
+      ? "📌 recado da central" : `📌 recado de ${m.sender?.name || "?"}`;
   if (m.scope === "general") return "📢 geral";
   return m.recipientRole === "operator" ? "🔒 privado p/ central" : "🔒 privado";
 }
-// ----- recado ao entrar (central) + resumo de expiradas -----
-// Armar: o PRÓXIMO envio p/ essa pessoa vai com recado=1. Indicação
-// visual fica até enviar ou cancelar o modo (botão no recadoModeBox,
-// trocar p/ Geral ou clicar em Msg de alguém também desarma).
+// ----- recado (ao entrar / ao ocupado) + resumo de expiradas -----
+// Armar: o PRÓXIMO envio p/ essa pessoa vai com recado=1. Central
+// arma p/ colaborador (toca ao entrar); qualquer um arma p/ pessoa
+// ocupada (represado, toca ao sair da chamada). Indicação visual
+// fica até enviar ou cancelar (recadoModeBox, trocar p/ Geral ou
+// clicar em Msg de alguém também desarma).
 function armRecado(name) {
-  if (me?.role !== "operator" || !name) return;
+  if (!me || !name) return;
   recadoTarget = { name };
   $("voiceTo").value = name;
   $("messageTo").value = name;
   selectMessageDestination("private");
+  setRoomView("messages");
   updateRecadoUi();
   setRecordStatus(`📌 Recado armado para ${name}: grave e envie; ` +
-    "toca sozinho quando a pessoa entrar, mesmo dias depois.");
-  logInfo(`Recado ao entrar armado para ${name} (próximo envio).`);
+    "toca sozinho quando a pessoa entrar ou sair da chamada.");
+  logInfo(`Recado armado para ${name} (próximo envio).`);
 }
 function clearRecadoMode() {
   if (!recadoTarget) return;
@@ -1017,7 +1273,7 @@ async function playVoiceQueue() {
   $("voiceBox").hidden = false;
   $("playVoiceBtn").hidden = true;
   $("voiceText").textContent = (message.recado || message.kind === "recado")
-    ? "📌 Recado da Central — ouvindo automaticamente…"
+    ? `📌 Recado de ${message.sender.name} — ouvindo automaticamente…`
     : `🔔 Mensagem ${messageScopeLabel(message)} de ${message.sender.name} — ouvindo automaticamente…`;
   beep();
   try {
@@ -1091,9 +1347,10 @@ async function replayMessage(m) {
   }
 }
 
-// Lista de recentes (recebidas e enviadas): quem mandou, hora, escopo,
-// duração e status/receipts. Central vê todas; colaborador, só as dele
-// (o servidor filtra). Cancelar aparece enquanto ninguém ouviu.
+// Lista de recentes como no app: cartões, mais recente no topo,
+// avatar/inicial, nome, horário, duração, destino e selo
+// NOVA/expirada/recado; tocar no cartão ouve de novo (replay).
+// Central vê todas; colaborador, só as dele (o servidor filtra).
 async function refreshMessageList() {
   if (!me || communicationMode() === "live") return;
   const { messages, expiredSummary } = await get("/api/v1/messages?limit=30");
@@ -1103,53 +1360,70 @@ async function refreshMessageList() {
   for (const m of messages || []) {
     const li = document.createElement("li");
     const isRecado = m.recado || m.kind === "recado";
+    const isExpired = m.myStatus === "expirada" || m.expiredForMe ||
+      m.status === "expired";
+    const isNew = m.direction === "received" && !m.playedByMe &&
+      m.status !== "cancelled" && !isExpired;
     if (isRecado) li.classList.add("recado");
-    if (m.myStatus === "expirada" || m.expiredForMe) li.classList.add("expired");
-    if (m.direction === "received" && !m.playedByMe &&
-        m.status !== "cancelled" && m.status !== "expired" &&
-        m.myStatus !== "expirada")
-      li.classList.add("unplayed");
+    if (isExpired) li.classList.add("expired");
+    if (isNew) li.classList.add("unplayed");
     const when = new Date(m.createdAt).toLocaleTimeString("pt-BR",
       { hour: "2-digit", minute: "2-digit" });
-    const dest = m.scope === "general" ? "geral"
-      : m.recipientRole === "operator" ? "central" : (m.recipient || "?");
+    const dest = m.scope === "general" ? "📢 Geral"
+      : m.recipientRole === "operator" ? "🔒 Central" : `🔒 ${m.recipient || "?"}`;
     const heard = (m.receipts || []).filter((r) => r.playedAt).map((r) => r.name);
     const status = m.status === "cancelled" || m.myStatus === "cancelada"
       ? "🚫 cancelada"
-      : m.myStatus === "expirada" || m.expiredForMe
-        ? (m.audioAvailable
-          ? "⌛ expirada — não tocou sozinha; ouça manualmente"
-          : "⌛ expirada")
-      : m.status === "expired" ? "⌛ expirada"
+      : isExpired
+        ? (m.audioAvailable ? "⌛ expirada — ouça manualmente" : "⌛ expirada")
       : heard.length ? `✅ ouvida por ${heard.join(", ")}`
-      : isRecado ? "📌 recado aguardando ouvir (toca ao entrar)"
+      : isRecado ? "📌 aguardando ouvir (toca ao entrar/sair da chamada)"
       : m.receiptsSummary?.delivered ? "📥 entregue, aguardando ouvir"
       : "⏳ aguardando ouvir";
-    const text = document.createElement("span");
-    const who = isRecado
-      ? (m.direction === "received" ? "📌 Recado da Central"
-        : m.mine ? `📌 Recado para ${dest}`
-        : `📌 Recado ${m.sender?.name || "?"} → ${dest}`)
-      : `${m.scope === "general" ? "📢" : "🔒"} ${m.sender?.name || "?"} → ${dest}`;
-    text.textContent =
-      `${who} · ${when}` +
+    li.appendChild(avatarEl(m.sender || { name: "?" }));
+    const main = document.createElement("span");
+    main.className = "msgMain";
+    const top = document.createElement("span");
+    top.className = "msgTop";
+    const name = document.createElement("span");
+    name.className = "msgName";
+    name.textContent = isRecado && m.direction === "received"
+      ? `📌 Recado de ${m.sender?.name || "?"}`
+      : (m.sender?.name || "?") + (m.mine ? " (você)" : "");
+    const time = document.createElement("span");
+    time.className = "msgTime";
+    time.textContent = when;
+    top.append(name, time);
+    const meta = document.createElement("span");
+    meta.className = "msgMeta";
+    const badge = isRecado ? `<span class="msgBadge recado">RECADO</span> `
+      : isExpired ? `<span class="msgBadge expired">EXPIRADA</span> `
+      : isNew ? `<span class="msgBadge">NOVA</span> ` : "";
+    meta.innerHTML = badge;
+    meta.append(document.createTextNode(
+      `${dest}` +
       (m.durationSec ? ` · ${Math.round(m.durationSec)}s` : "") +
-      ` · ${status}` + (m.playedByMe ? " · você ouviu" : "");
-    li.appendChild(text);
+      ` · ${status}` + (m.playedByMe ? " · você ouviu" : "")));
+    main.append(top, document.createElement("br"), meta);
+    li.appendChild(main);
     const btns = document.createElement("span");
     btns.className = "msgBtns";
     if (m.audioAvailable) {
       const play = document.createElement("button");
+      play.className = "playBtn";
       play.textContent = "▶️ Ouvir";
       play.title = "Ouvir de novo";
-      play.onclick = () => replayMessage(m);
+      play.onclick = (e) => { e.stopPropagation(); replayMessage(m); };
       btns.appendChild(play);
+      li.title = "Toque para ouvir de novo";
+      li.onclick = () => replayMessage(m);
     }
     if ((m.mine || me.role === "operator") && !heard.length &&
         m.status !== "cancelled" && m.status !== "expired") {
       const cancel = document.createElement("button");
       cancel.textContent = "Cancelar";
-      cancel.onclick = async () => {
+      cancel.onclick = async (e) => {
+        e.stopPropagation();
         const r = await post(`/api/v1/messages/${m.id}/cancel`);
         if (r.error) alert(r.error.message);
         refreshMessageList();
@@ -1160,7 +1434,7 @@ async function refreshMessageList() {
     ul.appendChild(li);
   }
   if (!ul.children.length)
-    ul.innerHTML = "<li>Nenhuma mensagem ainda. Toque no botão para gravar a primeira.</li>";
+    ul.innerHTML = "<li>Nenhuma mensagem ainda. Toque no botão azul para gravar a primeira.</li>";
 }
 
 // Gravar mensagem (até o limite do /config) e enviar: um toque grava,
@@ -1173,6 +1447,9 @@ let recordCancelled = false, recordStarting = false, recordStream = null;
 let recordDestination = null; // { scope, to, label } da gravação atual
 
 function selectedMessageDestination() {
+  if (recadoTarget)
+    return { scope: "private", to: recadoTarget.name,
+      label: recadoTarget.name, recado: true };
   const value = document.querySelector('input[name="messageDest"]:checked')?.value || "general";
   if (value === "general") return { scope: "general", to: null, label: "Geral" };
   if (me?.role === "operator") {
@@ -1297,7 +1574,7 @@ async function toggleRecording() {
       setRecordStatus("❌ " + (data.error?.message || "falha ao enviar"));
       return;
     }
-    logInfo(`${dest.recado ? "Recado ao entrar enviado" : "Mensagem de voz enviada"} ` +
+    logInfo(`${dest.recado ? "Recado enviado" : "Mensagem de voz enviada"} ` +
       `para ${dest.label} (${dest.scope}, ${Math.round(durationSec)}s, ` +
       `${Math.round(blob.size / 1024)} KB).`);
     setRecordStatus(dest.recado
@@ -1456,15 +1733,34 @@ function refreshJoinForm() {
   const role = selectedRole();
   $("operatorPassword").hidden = role !== "operator";
   $("pin").hidden = !(role === "collaborator" && config.pinRequired);
+  $("joinBtn").textContent = role === "operator" ? "ENTRAR COMO CENTRAL" : "ENTRAR";
 }
 document.querySelectorAll('input[name="role"]').forEach((r) => (r.onchange = refreshJoinForm));
 
 function showVersion(v) {
   const label = v ? `v${v}` : "v?";
   $("versionBadge").textContent = label;
+  $("roomVersion").textContent = label;
   $("versionFooter").textContent = `Sentinela PTT ${label}`;
   document.title = `Sentinela PTT ${label} — Sala Geral`;
 }
+// Mensagens x Participantes no mesmo espaço (como o app enxuto);
+// no computador o CSS mostra as duas colunas.
+let roomView = "messages";
+function setRoomView(view) {
+  roomView = view === "participants" ? "participants" : "messages";
+  const live = communicationMode() === "live";
+  $("messagePanel").hidden = live || roomView !== "messages";
+  $("participantsPanel").hidden = !live && roomView !== "participants";
+  $("tabMessages").setAttribute("aria-selected", String(roomView === "messages" && !live));
+  $("tabParticipants").setAttribute("aria-selected", String(roomView === "participants" || live));
+  $("participantsBtn").querySelector("span").textContent =
+    roomView === "participants" && !live ? "Mensagens" : "Participantes";
+}
+$("tabMessages").onclick = () => setRoomView("messages");
+$("tabParticipants").onclick = () => setRoomView("participants");
+$("participantsBtn").onclick = () =>
+  setRoomView(roomView === "participants" ? "messages" : "participants");
 // A tela segue o servidor: modo message = botão grava + painel de
 // mensagens; live = comportamento antigo; hybrid = PTT ao vivo +
 // painel com botão próprio de gravar.
@@ -1472,7 +1768,7 @@ function applyModeUi() {
   const mode = communicationMode();
   $("modePillText").textContent =
     mode === "message" ? "Mensagens" : mode === "hybrid" ? "Híbrido" : "Ao vivo";
-  $("messagePanel").hidden = mode === "live";
+  setRoomView(mode === "live" ? "participants" : roomView);
   if (me) renderCallPanel();
   else $("callPanel").hidden = !callsEnabled();
   $("messageRecordRow").hidden = mode !== "hybrid";
@@ -1480,8 +1776,8 @@ function applyModeUi() {
     ? "um toque grava · outro envia" : "gravar e enviar quando quiser";
   updateDestinationUi();
   if (mode === "message" && !me) {
-    $("pttLabel").textContent = "Toque para gravar";
-    $("pttSub").textContent = "mensagem de voz · um toque grava, outro envia";
+    $("pttLabel").textContent = "TOQUE P/ FALAR";
+    $("pttSub").textContent = "mensagem de voz";
   }
   if (me) { updatePttUi(false); updateSpeakerBanner(); }
 }
@@ -1497,6 +1793,13 @@ async function loadConfig() {
   config = c;
   applyModeUi();
   showVersion(c.version);
+  $("serverStatus").classList.remove("offline");
+  $("serverStatusText").textContent =
+    `Servidor online · v${c.version} · ${c.communicationMode || "live"}`;
+  $("joinServerInfo").textContent =
+    `${location.host} · modo ${c.communicationMode || "live"} · ` +
+    `chamadas ${c.features?.groupCall ? "ligadas" : "desligadas"} · ` +
+    `PIN ${c.pinRequired ? "exigido" : "não exigido"}`;
   if (!c.operatorAvailable) {
     document.querySelector('input[name="role"][value="operator"]').disabled = true;
     $("operatorNote").hidden = false;
@@ -1506,6 +1809,8 @@ async function loadConfig() {
 }
 const configReady = loadConfig().catch((err) => {
   logError(`Falha ao carregar /api/v1/config: ${err.message}`);
+  $("serverStatus").classList.add("offline");
+  $("serverStatusText").textContent = "Servidor indisponível — verifique a conexão";
   showVersion(null); return null;
 });
 
@@ -1590,6 +1895,22 @@ function connectEvents() {
     }
     if (ev.type === "call-ended" && currentCall?.id === ev.call.id)
       hideCall(ev.reason);
+    // Chamada em espera: aviso discreto, sem interromper o áudio.
+    if (ev.type === "call-waiting") {
+      logInfo(`Chamada em espera: ${ev.from?.name || "?"} está chamando ` +
+        `(${ev.kind === "group" ? "grupo" : "individual"}).`);
+      showCallNotice(`📞 ${ev.message || "Alguém está chamando"} — ` +
+        "você está ocupado(a); nada foi interrompido.", [], { discreet: true });
+    }
+    // Interrupção da central: aviso claro (entrou ou puxou).
+    if (ev.type === "call-interrupted") {
+      logWarn(`Chamada interrompida pela central (${ev.mode}): ${ev.message || ""}`);
+      showCallNotice(ev.mode === "join"
+        ? `🎧 ${ev.by?.name || "Central"} entrou nesta chamada.`
+        : `⚠️ ${ev.by?.name || "Central"} interrompeu a chamada de ` +
+          `${ev.target?.name || "você"} (urgente).`);
+      beep([980, 980]);
+    }
     // Eventos legados da chamada privada: o servidor emite os dois;
     // com call-* presente, private-* é só confirmação (sem duplicar).
     if (ev.type === "private-call-delivered") {
@@ -1664,7 +1985,11 @@ function setupSession(joined) {
   document.body.classList.toggle("operator", me.role === "operator");
   $("joinBox").hidden = true;
   $("radioBox").hidden = false;
+  $("meLabel").textContent =
+    `${me.name} · ${me.role === "operator" ? "Central" : "Colaborador"}`;
+  hideCallNotice();
   applyModeUi();
+  setRoomView(messageMode() ? "messages" : "participants");
   $("status").textContent = messageMode()
     ? (me.role === "operator"
       ? "Você é a central 🎧 — grave para o Geral ou para um colaborador; respostas tocam sozinhas."
@@ -1675,7 +2000,8 @@ function setupSession(joined) {
   $("pttBtn").disabled = false;
   updatePttUi(false);
   renderUsers();
-  // Grupo em andamento ao entrar: já entra ouvindo (bipe + canal).
+  // Quem entra na sala não entra em grupo existente; `call` só vem
+  // se já for participante (ex.: reconexão). Aí entra ouvindo.
   if (joined.call) showCall(joined.call, { incoming: true });
   if (me.role === "operator") {
     $("operatorBox").hidden = false;
@@ -1686,6 +2012,24 @@ function setupSession(joined) {
   enqueueVoiceMessages(joined.pendingMessages); // ouve ao entrar, sem tocar
   refreshMessageList();
 }
+
+$("leaveBtn").onclick = async () => {
+  if (!me) return;
+  logInfo("Saindo da sala pelo botão Sair.");
+  stopHandsFree("saiu da sala");
+  await post("/api/v1/leave").catch(() => {});
+  if (eventsSource) eventsSource.close();
+  disconnectAudio();
+  resetPttToggle("saiu da sala");
+  me = null;
+  currentCall = null;
+  users.clear();
+  $("radioBox").hidden = true;
+  $("joinBox").hidden = false;
+  $("pttBtn").disabled = true;
+  document.body.classList.remove("operator", "in-private");
+  refreshJoinForm();
+};
 
 $("joinBtn").onclick = async () => {
   const name = $("name").value.trim();
@@ -1720,6 +2064,82 @@ $("joinBtn").onclick = async () => {
   $("room").textContent = joined.room.name + (joined.user.role === "operator" ? " — central 🎧" : "");
   setupSession(joined);
 };
+
+// ----- mãos livres (VOX) no web -----
+// Toggle simples e honesto: só funciona dentro de chamada ou no
+// canal geral ao vivo (live/hybrid). Monitora o nível do microfone;
+// voz acima do limiar pede o floor e transmite, silêncio devolve.
+// Fora de chamada no modo mensagem não finge função: avisa e não liga.
+let handsFreeOn = false;
+let voxStream = null, voxAnalyser = null, voxTimer = null;
+let voxVoiceSince = 0, voxSilenceSince = 0;
+
+function updateHandsFreeUi() {
+  const btn = $("handsFreeBtn");
+  btn.setAttribute("aria-pressed", String(handsFreeOn));
+  btn.querySelector("span").textContent =
+    handsFreeOn ? "Mãos livres ligado" : "Mãos livres";
+}
+async function startHandsFree() {
+  if (!me || handsFreeOn) return;
+  if (!currentCall && !liveEnabled()) {
+    showCallNotice("🎧 Mãos livres funciona dentro de uma chamada " +
+      "(ou no canal ao vivo). Entre numa chamada e ligue de novo.");
+    logInfo("Mãos livres: fora de chamada no modo mensagem; não ligado.");
+    return;
+  }
+  const stream = await requestMicStream("mãos livres (VOX)");
+  if (!stream) return alert("Não consegui acessar o microfone p/ mãos livres.");
+  const ctx = ensureAudioCtx();
+  const source = ctx.createMediaStreamSource(stream);
+  voxAnalyser = ctx.createAnalyser();
+  voxAnalyser.fftSize = 512;
+  source.connect(voxAnalyser);
+  voxStream = stream;
+  handsFreeOn = true;
+  voxVoiceSince = 0; voxSilenceSince = 0;
+  updateHandsFreeUi();
+  logInfo("Mãos livres ligado: fale e ele transmite; silêncio devolve o canal.");
+  $("status").textContent = "🎧 Mãos livres ligado — é só falar.";
+  const data = new Float32Array(voxAnalyser.fftSize);
+  voxTimer = setInterval(() => {
+    if (!handsFreeOn || !voxAnalyser) return;
+    if (!currentCall && !liveEnabled()) return stopHandsFree("saiu da chamada");
+    voxAnalyser.getFloatTimeDomainData(data);
+    let sum = 0;
+    for (const v of data) sum += v * v;
+    const rms = Math.sqrt(sum / data.length);
+    const now = Date.now();
+    if (rms > 0.045) {
+      voxSilenceSince = 0;
+      if (!voxVoiceSince) voxVoiceSince = now;
+      if (now - voxVoiceSince > 140 && !pttOn && !transmitting)
+        startTalk("mãos livres");
+    } else {
+      voxVoiceSince = 0;
+      if (pttOn || transmitting) {
+        if (!voxSilenceSince) voxSilenceSince = now;
+        if (now - voxSilenceSince > 900) {
+          voxSilenceSince = 0;
+          stopTalk("silêncio (mãos livres)");
+        }
+      }
+    }
+  }, 90);
+}
+function stopHandsFree(reason = "desligado") {
+  if (!handsFreeOn && !voxStream) return;
+  handsFreeOn = false;
+  clearInterval(voxTimer);
+  voxTimer = null;
+  voxAnalyser = null;
+  stopMicStream(voxStream, "mãos livres " + reason);
+  voxStream = null;
+  updateHandsFreeUi();
+  logInfo(`Mãos livres desligado (${reason}); microfone de monitoramento liberado.`);
+}
+$("handsFreeBtn").onclick = () =>
+  handsFreeOn ? stopHandsFree("botão") : startHandsFree();
 
 // ----- PTT por toque alternado (geral ou privado: mesmo botão) -----
 // Um toque pede o floor e liga a transmissão; o toque seguinte para

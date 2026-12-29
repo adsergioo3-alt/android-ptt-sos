@@ -76,8 +76,12 @@ test("config: modo message padrão, features, orientações e negociação", asy
   assert.equal(plain.json.audio.enabled, true);
   assert.equal(plain.json.audio.forGeneralLive, false);
   assert.equal(plain.json.audio.forCalls, true);
-  assert.deepEqual(plain.json.clientGuidance.calls,
-    { group: true, individual: true, autoJoinListen: true, toggleTalk: true });
+  assert.deepEqual(plain.json.clientGuidance.calls, { group: true, individual: true, autoJoinListen: true, toggleTalk: true,
+    selectableParticipants: true, busyStatus: true, callWaiting: true,
+    operatorInterrupt: true, busyRecado: true });
+  for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
+      "operatorInterrupt", "busyRecado"])
+    assert.equal(plain.json.features[f], true, f);
   assert.equal(plain.json.audio.transport, "websocket"); // campo antigo preservado
   assert.equal(plain.json.clientGuidance.primaryAction, "record-message");
   assert.equal(plain.json.clientGuidance.recordToggle, true);
@@ -397,8 +401,12 @@ test("modo message: geral ao vivo recusado, chamadas funcionam; hybrid reativa o
     assert.equal(config.json.features.privateCall, false);
     assert.equal(config.json.features.liveAudio, false);
     assert.equal(config.json.audio.enabled, false);
-    assert.deepEqual(config.json.clientGuidance.calls,
-      { group: false, individual: false, autoJoinListen: false, toggleTalk: false });
+    assert.deepEqual(config.json.clientGuidance.calls, { group: false, individual: false, autoJoinListen: false, toggleTalk: false,
+      selectableParticipants: false, busyStatus: false, callWaiting: false,
+      operatorInterrupt: false, busyRecado: false });
+    for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
+        "operatorInterrupt", "busyRecado"])
+      assert.equal(config.json.features[f], false, f);
     const group = await call("/calls/group", { method: "POST", token: ivan.token });
     assert.equal(group.status, 403);
     assert.equal(group.json.error.code, "calls_disabled");

@@ -19,10 +19,12 @@ test("painel de mensagens: destino, lista e cancelar gravação", () => {
     assert.match(html, new RegExp(`id="${id}"`), id);
   assert.match(html, /name="messageDest" value="general"/);
   assert.match(html, /name="messageDest" value="private"/);
-  // Dark mode e compacto do v1.7.3 continuam.
-  assert.match(css, /html\[data-theme="dark"\]/);
+  // Tema escuro azul-marinho (cara do app) + variante clara.
+  assert.match(css, /color-scheme: dark/);
+  assert.match(css, /html\[data-theme="light"\]/);
   assert.match(css, /#messagePanel/);
-  assert.match(css, /html\[data-theme="dark"\] #messageList li/);
+  assert.match(css, /#messageList li\.unplayed/);
+  assert.match(css, /--orange:/); // cara do app: laranja destaque
 });
 
 test("modo vem do servidor: config + snapshot do join + protocolo", () => {
@@ -34,14 +36,14 @@ test("modo vem do servidor: config + snapshot do join + protocolo", () => {
   assert.match(app, /"X-Sentinela-Protocol": "2"/);
   assert.match(app, /protocolVersion: 2/);
   assert.match(app, /function applyModeUi\(\)/);
-  assert.match(app, /\$\("messagePanel"\)\.hidden = mode === "live";/);
+  assert.match(app, /setRoomView\(mode === "live" \? "participants" : roomView\);/);
 });
 
 test("botão principal grava por toque alternado no modo message", () => {
   assert.match(app, /if \(!currentCall && messageMode\(\)\) \{\n    logInfo\(`Mensagem: toque para/);
-  assert.match(app, /"Toque para gravar"/);
-  assert.match(app, /`Gravando \$\{sec\}s`/);
-  assert.match(app, /toque para parar e enviar/);
+  assert.match(app, /"TOQUE P\/ FALAR"/);
+  assert.match(app, /`GRAVANDO \$\{sec\}s`/);
+  assert.match(app, /toque p\/ parar e enviar/);
   assert.match(app, /\$\("cancelMessageBtn"\)\.onclick = cancelRecording;/);
   // Mic capturado só gravando e liberado ao parar/cancelar.
   assert.match(app, /recordStream = await requestMicStream\("gravação de mensagem de voz"\)/);

@@ -9,14 +9,21 @@
 //   indisponível — nunca existe senha padrão.
 // - Presença e controle de quem fala (floor) em memória
 // - Chamadas (v1.1.0, capacidade ADITIVA sobre qualquer modo,
-//   inclusive "message"): sessão em GRUPO (todos os presentes, quem
-//   entra durante entra ouvindo) e INDIVIDUAL (só o par, qualquer
-//   par neste teste; central<->colaborador quando houver central).
+//   inclusive "message"): sessão em GRUPO e INDIVIDUAL (só o par).
 //   Quem recebe ouve automaticamente (cliente abre o canal de áudio
 //   e confirma prontidão), microfone mudo, botão de falar por toque
 //   alternado só dentro da chamada. Desligável com SENTINELA_CALLS=0.
 //   A chamada privada antiga central->colaborador continua como alias
 //   interno (sessão individual legada, eventos private-* mantidos).
+// - Grupo selecionável + ocupado + interrupção (v1.3.0): grupo aceita
+//   participantIds (só escolhidos entram; vários grupos simultâneos;
+//   quem entra na sala NÃO entra em grupo existente). Presença traz
+//   busy sem revelar participantes alheios. Colaborador chamando
+//   ocupado recebe 409 target_busy, o ocupado recebe call-waiting
+//   discreto e pode receber recado represado. A CENTRAL PODE
+//   INTERROMPER QUALQUER CHAMADA: entra na chamada do alvo (join),
+//   puxa o alvo p/ individual urgente (pull), puxa ocupados
+//   selecionados p/ grupo e gerencia participantes de qualquer grupo.
 // - MODO DE COMUNICAÇÃO dirigido pelo servidor (v1.0.0, SENTINELA_MODE):
 //   "message" (padrão) = mensagens de voz gravadas como modo principal
 //   e voz ao vivo GERAL desativada por configuração (chamadas em
@@ -42,9 +49,12 @@
 //   fila de autoplay DAQUELE destinatário (status "expirada" p/ ele,
 //   resumo expiredSummary ao entrar), mas continua no histórico e
 //   ouvível manualmente enquanto o áudio existir (TTL de 24 h).
-//   RECADO AO ENTRAR (?to=<nome>&recado=1, só central -> colaborador
+//   RECADO AO ENTRAR (?to=<nome>&recado=1, central -> colaborador
 //   nomeado) não expira p/ autoplay: fica na fila até ser ouvido,
 //   mesmo dias depois (áudio retido até VOICE_MESSAGE_RETENTION_MS).
+//   Recado ao OCUPADO (v1.3.0): qualquer autenticado deixa recado p/
+//   pessoa online ocupada nomeada (colaborador ou central); fica
+//   represado durante a chamada e toca ao sair dela ou ao entrar.
 // - Eventos em tempo real: SSE (/api/v1/events) ou long-polling
 //   (/api/v1/events/poll) para plataformas sem suporte a SSE
 // - Voz ao vivo PELO SERVIDOR (v1.6.0, sem WebRTC/TURN): WebSocket em
@@ -189,6 +199,14 @@ function configSnapshot(clientProtocol = null) {
       // expiraram p/ autoplay sem serem ouvidas.
       recadoAoEntrar: true,
       expiredSummary: true,
+      // v1.3.0: grupo com participantes escolhidos, status ocupado,
+      // call-waiting discreto, interrupção pela central (join/pull)
+      // e recado ao ocupado. Ligados junto com as chamadas.
+      selectableGroupCall: calls,
+      busyStatus: calls,
+      callWaiting: calls,
+      operatorInterrupt: calls,
+      busyRecado: calls,
     },
     capabilities: {
       voiceMessageMaxBytes: voiceMaxBytes(),
@@ -228,6 +246,15 @@ function configSnapshot(clientProtocol = null) {
         individual: calls,
         autoJoinListen: calls,
         toggleTalk: calls,
+        // v1.3.0 (mesmos valores das features): seleção de
+        // participantes do grupo, selo Ocupado, aviso discreto de
+        // chamada em espera, interrupção da central e recado ao
+        // ocupado represado até sair da chamada.
+        selectableParticipants: calls,
+        busyStatus: calls,
+        callWaiting: calls,
+        operatorInterrupt: calls,
+        busyRecado: calls,
       },
     },
     negotiation: negotiationFor(clientProtocol),
@@ -344,9 +371,13 @@ function normalizeMessage(m) {
   const kind = (m.kind === "recado" || m.recado === true) ? "recado" : "message";
   const scope = kind === "recado" ? "private"
     : (m.scope === "general" ? "general" : "private");
+  // Recado antigo é central -> colaborador; recado ao ocupado
+  // (v1.3.0) pode ter destinatário colaborador OU central nomeada,
+  // então o recipientRole gravado é respeitado quando existe.
   const recipientRole = scope === "general" ? null
-    : kind === "recado" ? "collaborator"
-    : (m.recipientRole === "operator" ? "operator" : "collaborator");
+    : (m.recipientRole === "operator" || m.recipientRole === "collaborator")
+      ? m.recipientRole
+      : kind === "recado" ? "collaborator" : "collaborator";
   let receipts = (m.receipts && typeof m.receipts === "object") ? { ...m.receipts } : {};
   if (!Object.keys(receipts).length && scope === "private" &&
       recipientRole === "collaborator" && m.recipientNormalized &&
@@ -388,7 +419,13 @@ function isSender(m, identity) {
 function isRecipientParty(m, identity) {
   if (!identity || isSender(m, identity)) return false;
   if (m.scope === "general") return true;
-  if (m.recipientRole === "operator") return identity.role === "operator";
+  if (m.recipientRole === "operator") {
+    // Privado p/ central sem nome: qualquer sessão da central.
+    // Recado ao ocupado p/ central NOMEADA: só aquela identidade.
+    if (!m.recipientNormalized) return identity.role === "operator";
+    return identity.role === "operator" &&
+      identity.normalized === m.recipientNormalized;
+  }
   return identity.role === "collaborator" &&
     identity.normalized === m.recipientNormalized;
 }
@@ -431,11 +468,27 @@ function expiredForIdentity(m, identity, now = Date.now()) {
   if (m.status === "cancelled" || receiptOf(m, identity)?.playedAt) return false;
   return autoplayPassed(m, now) || m.status === "expired";
 }
+// Identidade ocupada: há sessão online dela e TODAS as sessões
+// online estão em chamada (com uma sessão livre, ela pode ouvir).
+function identityBusy(identity) {
+  if (!identity) return false;
+  const ids = onlineIdsForKey(identity.key);
+  return ids.length > 0 && ids.every((id) => userCall.has(id));
+}
+// Recado represado: destinatário ocupado agora — não toca durante a
+// chamada; o servidor entrega ao sair dela (voice-messages-pending)
+// ou na próxima entrada, até ser ouvido.
+function recadoHeldFor(m, identity) {
+  return m.kind === "recado" && isRecipientParty(m, identity) &&
+    !receiptOf(m, identity)?.playedAt && identityBusy(identity);
+}
 // Pode tocar sozinha p/ quem pediu: destinatário, não ouvida, áudio
-// disponível e (recado OU dentro da validade de autoplay).
+// disponível e (recado OU dentro da validade de autoplay). Recado
+// p/ ocupado fica represado (autoplayEligible=false enquanto busy).
 function autoplayEligibleFor(m, identity, now = Date.now()) {
   return audioAvailable(m) && isRecipientParty(m, identity) &&
-    !receiptOf(m, identity)?.playedAt && !autoplayPassed(m, now);
+    !receiptOf(m, identity)?.playedAt && !autoplayPassed(m, now) &&
+    !recadoHeldFor(m, identity);
 }
 // Status do ponto de vista de quem pediu (aditivo ao status agregado).
 function myStatusFor(m, identity, now = Date.now()) {
@@ -572,6 +625,8 @@ function messageSummaryFor(m, identity) {
     autoplayEligible: autoplayEligibleFor(n, identity),
     expiredForMe: expiredForIdentity(n, identity),
     myStatus: myStatusFor(n, identity),
+    // v1.3.0: recado represado porque o destinatário está ocupado.
+    recadoHeld: recadoHeldFor(n, identity),
   };
 }
 function messageFilePath(m) {
@@ -802,8 +857,10 @@ function statusOf(userId) {
 }
 function publicUser(id) {
   const p = presence.get(id);
+  // busy (v1.3.0): em qualquer chamada. Não revela com quem nem os
+  // participantes de chamada alheia — só o selo Ocupado.
   return p ? { id, name: p.name, role: p.role, status: statusOf(id),
-    audioReady: !!p.audioReady } : null;
+    busy: userCall.has(id), audioReady: !!p.audioReady } : null;
 }
 function usersOnline() {
   return [...presence.keys()].map(publicUser);
@@ -813,12 +870,15 @@ function pushStatus(userId) {
   if (u) pushEvent("user-status", { user: u });
 }
 
-// ---------- chamadas em grupo e individual (v1.1.0) ----------
-// Uma sessão por pessoa. Grupo: todos os presentes (exceto quem está
-// em individual, que fica isolado) e quem entra na sala durante a
-// chamada entra ouvindo. Individual: só o par recebe eventos/áudio;
-// terceiro só vê o status público "private" (ocupado).
-// A chamada privada antiga é uma individual com legacyPrivate=true:
+// ---------- chamadas em grupo e individual ----------
+// Uma sessão por pessoa, mas VÁRIOS grupos simultâneos (subconjuntos
+// diferentes, v1.3.0). Grupo sem lista: todos os presentes livres.
+// Grupo com participantIds: só escolhidos (+ quem iniciou). Quem
+// entra na sala NÃO entra em grupo existente. Individual: só o par
+// recebe eventos/áudio; terceiro só vê busy/status ocupado, sem
+// participantes alheios. Colaborador nunca interrompe ocupado
+// (call-waiting discreto + recado); a central interrompe qualquer
+// chamada (join/pull). A privada antiga é individual legada:
 // mesmo isolamento, eventos private-* e campos operator/target.
 function participantSnapshot(userId) {
   const p = presence.get(userId);
@@ -838,6 +898,10 @@ function callSummary(call, extra = {}) {
     startedAt: call.startedAt,
     participants,
     speaker: call.speaker, // quem transmite na sessão (ou null)
+    // v1.3.0: quem foi selecionado na criação (grupo com lista =
+    // escolhidos + starter; sem lista = presentes livres; individual
+    // = o par). Participantes atuais podem mudar depois.
+    selectedParticipantIds: [...(call.selectedParticipantIds || [])],
     ...extra,
   };
   if (call.legacyPrivate) {
@@ -861,9 +925,11 @@ function currentCallOf(userId) {
   const id = userCall.get(userId);
   return id ? calls.get(id) || null : null;
 }
+function activeGroupCalls() {
+  return [...calls.values()].filter((call) => call.type === "group");
+}
 function activeGroupCall() {
-  for (const call of calls.values()) if (call.type === "group") return call;
-  return null;
+  return activeGroupCalls()[0] || null;
 }
 function touchCall(call) { call.lastActivityAt = Date.now(); }
 function callParticipantIds(call) { return [...call.participants.keys()]; }
@@ -901,19 +967,107 @@ function persistCallLog(call, patch = {}) {
     // finalParticipants = quem estava ao encerrar (patch no fim).
     participants: [...call.everParticipants.values()]
       .map((u) => ({ id: u.id, name: u.name, role: u.role })),
+    // v1.3.0 (auditoria, só operador): seleção inicial, mudanças de
+    // participantes e interrupções da central.
+    selectedParticipantIds: [...(call.selectedParticipantIds || [])],
+    participantChanges: [...(call.participantChanges || [])],
+    interruptions: [...(call.interruptions || [])],
     ...patch,
   });
 }
 
-function addCallParticipant(call, userId) {
+function recordParticipantChange(call, action, userId, byId, reason = null) {
+  const user = participantSnapshot(userId) ||
+    call.everParticipants.get(userId) || { id: userId, name: "?", role: "collaborator" };
+  const by = byId ? (participantSnapshot(byId) ||
+    call.everParticipants.get(byId) || { id: byId, name: "?", role: "collaborator" }) : null;
+  call.participantChanges.push({
+    at: new Date().toISOString(), action,
+    user: { id: user.id, name: user.name, role: user.role },
+    by: by ? { id: by.id, name: by.name, role: by.role } : null,
+    ...(reason ? { reason } : {}),
+  });
+}
+
+function addCallParticipant(call, userId, { byId = null, reason = null,
+    recordChange = true } = {}) {
   const snapshot = participantSnapshot(userId);
   if (!snapshot) return false;
+  clearGeneralFloorFor([userId]);
   call.participants.set(userId, snapshot);
   call.everParticipants.set(userId, snapshot);
   userCall.set(userId, call.id);
   touchCall(call);
+  if (recordChange) recordParticipantChange(call, "added", userId, byId, reason);
   persistCallLog(call);
   return true;
+}
+
+// Aviso discreto ao ocupado: NÃO interrompe áudio nem floor; só
+// informa quem está chamando (e o grupo, quando houver).
+function pushCallWaiting(fromId, targetId, kind, callId = null) {
+  const from = publicUser(fromId);
+  if (!from || !presence.has(targetId)) return;
+  pushEvent("call-waiting", {
+    from, kind,
+    ...(callId ? { callId } : {}),
+    message: `${from.name} está chamando`,
+  }, { to: targetId });
+}
+
+// Interrupção da central: aviso claro aos envolvidos. mode "join" =
+// central entrou na chamada do alvo; "pull" = alvo puxado p/ outra
+// chamada (grupo/individual). callId = chamada de destino.
+function pushCallInterrupted({ byId, targetId, fromCallId = null,
+    toCallId, mode, recipients }) {
+  const by = publicUser(byId) || participantSnapshot(byId);
+  const target = publicUser(targetId) || participantSnapshot(targetId);
+  const ids = [...new Set((recipients || []).filter((id) => presence.has(id)))];
+  if (!ids.length) return;
+  pushEvent("call-interrupted", {
+    mode, by, target,
+    callId: toCallId, fromCallId, toCallId,
+    message: mode === "join"
+      ? `${by?.name || "Central"} entrou na chamada`
+      : `${by?.name || "Central"} interrompeu a chamada de ${target?.name || "você"}`,
+  }, { to: ids });
+}
+
+function recordInterruption(callsToLog, entry) {
+  for (const call of callsToLog) {
+    if (!call) continue;
+    if (!call.interruptions.some((i) => i.at === entry.at &&
+        i.by?.id === entry.by?.id && i.target?.id === entry.target?.id &&
+        i.fromCallId === entry.fromCallId && i.toCallId === entry.toCallId &&
+        i.mode === entry.mode))
+      call.interruptions.push(entry);
+    persistCallLog(call);
+  }
+}
+function interruptionEntry(byId, targetId, fromCallId, toCallId, mode) {
+  const by = participantSnapshot(byId) || { id: byId, name: "Central", role: "operator" };
+  const target = participantSnapshot(targetId) ||
+    { id: targetId, name: "?", role: "collaborator" };
+  return {
+    at: new Date().toISOString(),
+    by: { id: by.id, name: by.name, role: by.role },
+    target: { id: target.id, name: target.name, role: target.role },
+    fromCallId: fromCallId || null, toCallId, mode,
+  };
+}
+
+// Ao sair/encerrar chamada: entrega pendentes/recados represados a
+// quem ficou livre (evento voice-messages-pending), se houver.
+function deliverPendingAfterCall(userIds) {
+  for (const userId of [...new Set(userIds || [])]) {
+    if (!presence.has(userId) || userCall.has(userId)) continue;
+    const identity = identityOf(userId);
+    const pending = pendingMessagesForIdentity(identity);
+    if (pending.length)
+      pushEvent("voice-messages-pending",
+        { messages: pending, expiredSummary: expiredSummaryForIdentity(identity) },
+        { to: userId });
+  }
 }
 
 // Libera o floor geral de quem entra em chamada (prioridade da
@@ -929,7 +1083,7 @@ function clearGeneralFloorFor(userIds) {
 }
 
 function createCall({ type, starterId, participantIds, legacyPrivate = false,
-    operatorId = null, targetId = null }) {
+    operatorId = null, targetId = null, selectedParticipantIds = null }) {
   clearGeneralFloorFor(participantIds);
   const starter = participantSnapshot(starterId);
   const call = {
@@ -945,6 +1099,10 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
     speaker: null,
     participants: new Map(),
     everParticipants: new Map(),
+    selectedParticipantIds: selectedParticipantIds
+      ? [...new Set(selectedParticipantIds)] : [...new Set(participantIds)],
+    participantChanges: [],
+    interruptions: [],
     lastActivityAt: Date.now(),
   };
   calls.set(call.id, call);
@@ -961,6 +1119,8 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
     startedBy: { ...starter },
     participants: [...call.everParticipants.values()]
       .map((u) => ({ id: u.id, name: u.name, role: u.role })),
+    selectedParticipantIds: [...call.selectedParticipantIds],
+    participantChanges: [], interruptions: [],
     startedAt: call.startedAt, deliveredAt: null,
     endedAt: null, endReason: null, durationMs: null,
   };
@@ -982,7 +1142,7 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
   return call;
 }
 
-function endCall(call, reason = "ended") {
+function endCall(call, reason = "ended", { deliverPendingTo = null } = {}) {
   if (!calls.has(call.id)) return;
   if (call.speaker) relay.endTransmission(call.speaker, "call-ended");
   call.speaker = null;
@@ -1010,14 +1170,24 @@ function endCall(call, reason = "ended") {
     pushEvent("private-call-ended", { call: summary, reason },
       { to: [call.operatorId, call.targetId] });
   for (const id of participantIds) pushStatus(id);
+  // Recados represados/pendentes tocam ao ficar livre. Quem está
+  // sendo puxado p/ outra chamada é excluído por quem chama.
+  deliverPendingAfterCall(deliverPendingTo || participantIds);
 }
 
 // Sair da sessão sem encerrar para os outros (grupo). Na individual,
 // sair encerra (o par fica sozinho). Retorna { ended }.
-function leaveCall(call, userId, reason = "left") {
+// Opções (v1.3.0): byId registra a mudança na auditoria; deliverPending
+// =false quando a pessoa está sendo puxada p/ outra chamada (recado
+// continua represado) ou saindo da sala.
+function leaveCall(call, userId, reason = "left",
+    { byId = null, deliverPending = true } = {}) {
   if (!call.participants.has(userId)) return { ended: false };
   if (call.type === "individual") {
-    endCall(call, reason);
+    recordParticipantChange(call, "removed", userId, byId || userId, reason);
+    const others = callParticipantIds(call).filter((id) => id !== userId);
+    endCall(call, reason,
+      { deliverPendingTo: deliverPending ? callParticipantIds(call) : others });
     return { ended: true };
   }
   const summaryBeforeLeave = callSummary(call);
@@ -1029,10 +1199,13 @@ function leaveCall(call, userId, reason = "left") {
   call.participants.delete(userId);
   if (userCall.get(userId) === call.id) userCall.delete(userId);
   touchCall(call);
+  recordParticipantChange(call,
+    reason === "removed" || reason === "interrupted" ? "removed" : "left",
+    userId, byId || userId, reason);
   persistCallLog(call);
   const remaining = callParticipantIds(call);
   console.log(`[chamada] group ${call.id.slice(0, 8)}: ` +
-    `${presence.get(userId)?.name || userId} saiu; restam ${remaining.length}`);
+    `${presence.get(userId)?.name || userId} saiu (${reason}); restam ${remaining.length}`);
   if (!remaining.length) {
     // Grupo vazio encerra; quem saiu recebe o próprio call-ended.
     const endedAt = new Date().toISOString();
@@ -1044,6 +1217,7 @@ function leaveCall(call, userId, reason = "left") {
       finalParticipants: [] });
     pushEvent("call-ended", { call: summary, reason: "empty" }, { to: userId });
     pushStatus(userId);
+    if (deliverPending) deliverPendingAfterCall([userId]);
     return { ended: true };
   }
   if (wasSpeaker)
@@ -1056,7 +1230,113 @@ function leaveCall(call, userId, reason = "left") {
     { call: callSummary(call), reason, groupContinues: true },
     { to: userId });
   pushStatus(userId);
+  if (deliverPending) deliverPendingAfterCall([userId]);
   return { ended: false };
+}
+
+// Tira a pessoa da chamada atual (se houver) sem entregar recado
+// represado: ela vai entrar em outra chamada em seguida (pull/join
+// da central, ou central saindo da própria chamada). Devolve os
+// envolvidos da chamada anterior p/ o aviso call-interrupted.
+function detachFromCurrentCall(userId, { byId = null, reason = "interrupted" } = {}) {
+  const call = currentCallOf(userId);
+  if (!call) return { call: null, involvedIds: [] };
+  const involvedIds = callParticipantIds(call);
+  if (call.type === "group")
+    leaveCall(call, userId, reason, { byId: byId || userId, deliverPending: false });
+  else
+    leaveCall(call, userId, reason, { byId: byId || userId, deliverPending: false });
+  return { call, involvedIds };
+}
+
+// Puxa o alvo ocupado p/ uma chamada de destino já criada (grupo ou
+// individual da central): sai da anterior (individual encerra, grupo
+// continua sem ele), entra ouvindo na nova, todos os envolvidos
+// recebem call-interrupted {mode:"pull"} e fica na auditoria.
+function pullIntoCall(operatorId, targetId, destCall) {
+  const fromCall = currentCallOf(targetId);
+  if (!fromCall || fromCall.id === destCall.id) return null;
+  const fromCallId = fromCall.id;
+  const entry = interruptionEntry(operatorId, targetId, fromCallId, destCall.id, "pull");
+  recordInterruption([fromCall, destCall], entry);
+  const { involvedIds } = detachFromCurrentCall(targetId,
+    { byId: operatorId, reason: "interrupted" });
+  addCallParticipant(destCall, targetId, { byId: operatorId, reason: "interrupted" });
+  // Quem já estava no destino vê a entrada; o puxado entra ouvindo.
+  pushCallEvent("call-started", destCall, {}, [targetId]);
+  pushCallEvent("call-updated", destCall, {},
+    callParticipantIds(destCall).filter((id) => id !== targetId));
+  pushStatus(targetId);
+  pushCallInterrupted({
+    byId: operatorId, targetId, fromCallId, toCallId: destCall.id, mode: "pull",
+    recipients: [...involvedIds, ...callParticipantIds(destCall)],
+  });
+  console.log(`[chamada] central interrompeu (pull) ${presence.get(targetId)?.name} ` +
+    `p/ ${destCall.type} ${destCall.id.slice(0, 8)}`);
+  return entry;
+}
+
+// Central ENTRA na chamada atual do alvo (join): sai da própria
+// chamada se estiver em outra, entra ouvindo com floor prioritário
+// (grantCallFloor já preempta p/ operador) e avisa os envolvidos.
+function operatorJoinCall(operatorId, targetId, destCall) {
+  const own = currentCallOf(operatorId);
+  const fromCallId = own && own.id !== destCall.id ? own.id : null;
+  let ownInvolved = [];
+  if (fromCallId) {
+    const detached = detachFromCurrentCall(operatorId,
+      { byId: operatorId, reason: "interrupted" });
+    ownInvolved = detached.involvedIds;
+  }
+  const entry = interruptionEntry(operatorId, targetId, fromCallId, destCall.id, "join");
+  recordInterruption([own && fromCallId ? own : null, destCall], entry);
+  addCallParticipant(destCall, operatorId, { byId: operatorId, reason: "operator-join" });
+  pushCallEvent("call-started", destCall, {}, [operatorId]);
+  pushCallEvent("call-updated", destCall, {},
+    callParticipantIds(destCall).filter((id) => id !== operatorId));
+  pushStatus(operatorId);
+  pushCallInterrupted({
+    byId: operatorId, targetId, fromCallId, toCallId: destCall.id, mode: "join",
+    recipients: [...ownInvolved, ...callParticipantIds(destCall)],
+  });
+  console.log(`[chamada] central entrou (join) na chamada ${destCall.type} ` +
+    `${destCall.id.slice(0, 8)} de ${presence.get(targetId)?.name}`);
+  return entry;
+}
+
+
+// Central puxa alvo ocupado p/ NOVA individual (urgente ou privada
+// legada): sai da própria chamada se houver, tira o alvo da dele
+// (individual anterior encerra, grupo continua sem ele), cria o par
+// (call-started + eventos legados se legacyPrivate) e avisa todos
+// os envolvidos com call-interrupted {mode:"pull"}.
+function pullToNewIndividual(operatorId, targetId, { legacyPrivate = false } = {}) {
+  let ownInvolved = [];
+  const own = currentCallOf(operatorId);
+  if (own) ownInvolved = detachFromCurrentCall(operatorId,
+    { byId: operatorId, reason: "interrupted" }).involvedIds;
+  const fromCall = currentCallOf(targetId);
+  const fromCallId = fromCall ? fromCall.id : null;
+  let involvedIds = [];
+  if (fromCall)
+    involvedIds = detachFromCurrentCall(targetId,
+      { byId: operatorId, reason: "interrupted" }).involvedIds;
+  const call = createCall({ type: "individual", starterId: operatorId,
+    participantIds: [operatorId, targetId], legacyPrivate,
+    operatorId: legacyPrivate ? operatorId : null,
+    targetId: legacyPrivate ? targetId : null,
+    selectedParticipantIds: [operatorId, targetId] });
+  if (fromCall) {
+    const entry = interruptionEntry(operatorId, targetId, fromCallId, call.id, "pull");
+    recordInterruption([fromCall, call], entry);
+    pushCallInterrupted({
+      byId: operatorId, targetId, fromCallId, toCallId: call.id, mode: "pull",
+      recipients: [...ownInvolved, ...involvedIds, operatorId, targetId],
+    });
+    console.log(`[chamada] central interrompeu (pull urgente) ` +
+      `${presence.get(targetId)?.name} p/ individual ${call.id.slice(0, 8)}`);
+  }
+  return call;
 }
 
 // Floor da sessão: um por vez; operador preempta (toma de quem está
@@ -1097,8 +1377,12 @@ function removeUser(userId, reason = "left") {
   // Chamada primeiro (encerra transmissão/floor com a presença ainda
   // válida p/ os resumos), depois fecha o canal de áudio.
   if (call) {
-    if (call.type === "group") leaveCall(call, userId, "peer-left");
-    else endCall(call, "peer-left");
+    if (call.type === "group")
+      leaveCall(call, userId, "peer-left", { deliverPending: false });
+    else
+      endCall(call, "peer-left", {
+        deliverPendingTo: callParticipantIds(call).filter((id) => id !== userId),
+      });
   }
   relay.userGone(userId); // encerra transmissão e fecha o canal de áudio
   presence.delete(userId);
@@ -1250,16 +1534,10 @@ const server = http.createServer(async (req, res) => {
     sessions.set(token, id);
     presence.set(id, { name: clean, role: userRole, lastSeen: Date.now(),
       sse: new Set(), audioReady: false });
-    // Chamada em grupo em andamento: quem entra na sala entra
-    // ouvindo (participante na hora; o resumo vai no campo `call`
-    // da resposta e os demais recebem call-updated).
-    const group = callsEnabled() ? activeGroupCall() : null;
-    if (group) {
-      addCallParticipant(group, id);
-      logCallReadiness(group, `${clean} entrou na sala e na chamada em grupo`);
-      pushCallEvent("call-updated", group, {},
-        callParticipantIds(group).filter((pid) => pid !== id));
-    }
+    // v1.3.0: quem entra na sala NÃO entra automaticamente em grupo
+    // existente (grupo é de participantes selecionados; vários
+    // grupos podem coexistir). O campo `call` do join vem null e a
+    // pessoa segue livre p/ mensagens até ser chamada/adicionada.
     const user = publicUser(id);
     // Cadastro leve: colaborador que já entrou pode receber mensagem
     // de voz pelo nome mesmo offline depois.
@@ -1374,43 +1652,104 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // ----- Chamadas em grupo e individual (v1.1.0) -----
+  // ----- Chamadas em grupo e individual (v1.3.0) -----
   // Capacidade aditiva em qualquer modo (inclusive message, sem
   // central): qualquer autenticado inicia. SENTINELA_CALLS=0 desliga.
-  // Resumo (summary): { id, type, startedBy, startedAt,
-  // participants:[{id,name,role,audioReady}], speaker }.
+  // Grupo selecionável + vários grupos; ocupado com call-waiting e
+  // recado; central interrompe qualquer chamada (join/pull).
+  const validIdList = (value) => Array.isArray(value) &&
+    value.every((id) => typeof id === "string" && id.length > 0);
+  const groupResponse = (call, busyParticipants = [],
+      unavailableParticipantIds = [], extra = {}) => ({
+    call: callSummary(call), busyParticipants, unavailableParticipantIds,
+    canLeaveRecado: busyParticipants.length > 0, ...extra,
+  });
+
   if (route === "POST /api/v1/calls/group") {
-    await readBody(req); // corpo opcional; consome p/ não travar o socket
+    const body = await readBody(req);
     if (!callsEnabled()) return failCallsDisabled(res);
+    if (body.participantIds !== undefined && !validIdList(body.participantIds))
+      return fail(res, 400, "invalid_participants",
+        "participantIds deve ser uma lista de ids de usuários online");
+    const isOperator = myRole === "operator";
     const mine = currentCallOf(me);
-    if (mine && mine.type === "individual")
-      return fail(res, 409, "caller_busy",
-        "você já está em uma chamada individual; encerre-a antes de chamar em grupo",
-        { call: callSummary(mine) });
-    const existing = activeGroupCall();
-    if (existing) {
-      // Já há grupo: retorna o existente (e entra nele quem ainda
-      // não é participante, ex.: tinha saído ou estava em individual).
-      if (!existing.participants.has(me)) {
-        clearGeneralFloorFor([me]);
-        addCallParticipant(existing, me);
-        logCallReadiness(existing, `${presence.get(me).name} entrou na chamada em grupo`);
-        pushCallEvent("call-updated", existing, {},
-          callParticipantIds(existing).filter((id) => id !== me));
-        pushStatus(me);
+
+    if (body.participantIds === undefined) {
+      // Compatibilidade: sem lista = todos os presentes livres.
+      if (mine && mine.type === "group")
+        return send(res, 200, groupResponse(mine));
+      if (mine && mine.type === "individual" && !isOperator)
+        return fail(res, 409, "caller_busy",
+          "você já está em uma chamada individual; encerre-a antes de chamar em grupo",
+          { call: callSummary(mine) });
+      const groups = activeGroupCalls();
+      if (groups.length) {
+        if (isOperator) {
+          // Central entra/interrompe o grupo existente (o mais
+          // antigo, se houver vários; p/ outro grupo, use lista).
+          const dest = groups[0];
+          const anchor = dest.participants.has(dest.startedBy.id)
+            ? dest.startedBy.id : callParticipantIds(dest)[0];
+          operatorJoinCall(me, anchor, dest);
+          return send(res, 200, groupResponse(dest, [], [],
+            { interrupted: true, mode: "join" }));
+        }
+        // Colaborador não convidado não entra à força em grupo
+        // alheio: 409 claro (sem call-waiting: ele não chamou uma
+        // pessoa). Pode criar o próprio grupo com participantIds.
+        return send(res, 409, {
+          busy: true, canLeaveRecado: true, groupCount: groups.length,
+          error: { code: "group_in_progress",
+            message: "já há chamada em grupo em andamento e você não é " +
+              "participante; crie um grupo com participantIds ou deixe recado",
+            busy: true, canLeaveRecado: true, groupCount: groups.length },
+        });
       }
-      return send(res, 200, { call: callSummary(existing) });
+      if (mine) detachFromCurrentCall(me, { byId: me, reason: "left" });
+      const freeIds = [...presence.keys()].filter((id) => !userCall.has(id));
+      const busyParticipants = [...presence.keys()]
+        .filter((id) => userCall.has(id)).map(publicUser);
+      const call = createCall({ type: "group", starterId: me,
+        participantIds: freeIds, selectedParticipantIds: freeIds });
+      return send(res, 201, groupResponse(call, busyParticipants));
     }
-    // Todos os presentes são participantes, exceto quem está em
-    // chamada individual (isolado: não recebe evento nem áudio).
-    const participantIds = [...presence.keys()].filter((id) => !userCall.has(id));
-    const call = createCall({ type: "group", starterId: me, participantIds });
-    return send(res, 201, { call: callSummary(call) });
+
+    // Com lista: starter sempre entra; só escolhidos online entram;
+    // não escolhidos não recebem call-started/áudio e seguem livres
+    // p/ mensagem. Vários grupos simultâneos são permitidos.
+    const selected = [me, ...new Set(body.participantIds.filter((id) => id !== me))];
+    if (mine && !isOperator)
+      return fail(res, 409, "caller_busy",
+        "você já está em uma chamada; saia dela antes de iniciar outro grupo",
+        { call: callSummary(mine) });
+    if (mine) detachFromCurrentCall(me, { byId: me, reason: "interrupted" });
+    const unavailableParticipantIds = selected.slice(1)
+      .filter((id) => !presence.has(id));
+    const onlineSelected = selected.slice(1).filter((id) => presence.has(id));
+    const busySelected = onlineSelected.filter((id) => userCall.has(id));
+    const freeSelected = onlineSelected.filter((id) => !userCall.has(id));
+    const call = createCall({ type: "group", starterId: me,
+      participantIds: [me, ...freeSelected], selectedParticipantIds: selected });
+    let busyParticipants = [];
+    let interruptedParticipants = [];
+    if (isOperator) {
+      // Central selecionou ocupado: puxa/interrompe p/ o grupo.
+      for (const id of busySelected) pullIntoCall(me, id, call);
+      interruptedParticipants = busySelected.map(publicUser).filter(Boolean);
+    } else {
+      // Colaborador: ocupado NÃO entra; recebe call-waiting discreto.
+      busyParticipants = busySelected.map(publicUser).filter(Boolean);
+      for (const id of busySelected) pushCallWaiting(me, id, "group", call.id);
+    }
+    return send(res, 201, groupResponse(call, busyParticipants,
+      unavailableParticipantIds, { interruptedParticipants }));
   }
 
   if (route === "POST /api/v1/calls/individual") {
     const body = await readBody(req);
     if (!callsEnabled()) return failCallsDisabled(res);
+    const urgent = body.urgent === true || body.interrupt === true;
+    const isOperator = myRole === "operator";
     // Destino por id (toId; targetId aceito) ou por nome (to).
     let targetId = body.toId || body.targetId || null;
     if (!targetId && body.to) {
@@ -1436,24 +1775,137 @@ const server = http.createServer(async (req, res) => {
     if (!presence.has(targetId))
       return fail(res, 404, "peer_offline", "pessoa não está na sala");
     const mine = currentCallOf(me);
-    if (mine)
+    const targetCall = currentCallOf(targetId);
+
+    // Já estão na mesma chamada.
+    if (mine && targetCall && mine.id === targetCall.id) {
+      if (isOperator && urgent && mine.type === "group") {
+        const call = pullToNewIndividual(me, targetId);
+        return send(res, 201, { call: callSummary(call),
+          interrupted: true, mode: "pull" });
+      }
+      return send(res, 200, { call: callSummary(mine),
+        interrupted: false, mode: "already" });
+    }
+
+    if (targetCall) {
+      if (!isOperator) {
+        // Colaborador nunca interrompe, mesmo com urgent/interrupt.
+        if (mine)
+          return fail(res, 409, "caller_busy",
+            "você já está em uma chamada", { call: callSummary(mine) });
+        pushCallWaiting(me, targetId, "individual");
+        const target = publicUser(targetId);
+        return send(res, 409, {
+          busy: true, target, canLeaveRecado: true,
+          error: { code: "target_busy",
+            message: "a pessoa já está em uma chamada (ocupada); " +
+              "deixe um recado que toca quando ela sair",
+            busy: true, target, canLeaveRecado: true },
+        });
+      }
+      if (urgent) {
+        const call = pullToNewIndividual(me, targetId);
+        return send(res, 201, { call: callSummary(call),
+          interrupted: true, mode: "pull" });
+      }
+      // Central sem urgência: ENTRA na chamada atual do alvo.
+      operatorJoinCall(me, targetId, targetCall);
+      return send(res, 200, { call: callSummary(targetCall),
+        interrupted: true, mode: "join" });
+    }
+
+    // Alvo livre.
+    if (mine) {
+      if (isOperator && urgent) {
+        detachFromCurrentCall(me, { byId: me, reason: "interrupted" });
+        const call = createCall({ type: "individual", starterId: me,
+          participantIds: [me, targetId] });
+        return send(res, 201, { call: callSummary(call),
+          interrupted: true, mode: "urgent" });
+      }
       return fail(res, 409, "caller_busy",
         mine.type === "individual"
           ? "você já está em uma chamada individual"
           : "você já está em uma chamada em grupo; saia dela antes de chamar individual",
         { call: callSummary(mine) });
-    if (userCall.has(targetId))
-      return fail(res, 409, "target_busy",
-        "a pessoa já está em uma chamada (ocupada)");
+    }
     const call = createCall({ type: "individual", starterId: me,
       participantIds: [me, targetId] });
     return send(res, 201, { call: callSummary(call) });
   }
 
+  // Gerenciar participantes do grupo: só quem iniciou ou a central
+  // (central pode gerenciar qualquer grupo, mesmo sem participar).
+  const participantsMatch = url.pathname.match(
+    /^\/api\/v1\/calls\/([^/]+)\/participants$/);
+  if (req.method === "POST" && participantsMatch) {
+    const body = await readBody(req);
+    if (!callsEnabled()) return failCallsDisabled(res);
+    const call = calls.get(participantsMatch[1]);
+    if (!call) return fail(res, 404, "call_not_found",
+      "chamada não encontrada ou já encerrada");
+    if (call.type !== "group")
+      return fail(res, 400, "invalid_call_type",
+        "participantes só são gerenciados em chamada em grupo");
+    const isOperator = myRole === "operator";
+    if (!isOperator && call.startedBy.id !== me)
+      return fail(res, 403, "participants_not_allowed",
+        "só quem iniciou o grupo (ou a central) gerencia participantes");
+    const addIds = body.addIds === undefined ? [] : body.addIds;
+    const removeIds = body.removeIds === undefined ? [] : body.removeIds;
+    if (!validIdList(addIds) || !validIdList(removeIds))
+      return fail(res, 400, "invalid_participants",
+        "addIds/removeIds devem ser listas de ids de usuários");
+    if (removeIds.includes(me))
+      return fail(res, 400, "cannot_remove_self",
+        "não remova a si mesmo por esta rota; use /leave para sair");
+    const conflict = addIds.filter((id) => removeIds.includes(id));
+    if (conflict.length)
+      return fail(res, 400, "conflicting_participants",
+        "a mesma pessoa não pode estar em addIds e removeIds");
+
+    const unavailableParticipantIds = [];
+    const busyParticipants = [];
+    const interruptedParticipants = [];
+    // Adições primeiro (grupo não esvazia no meio da operação).
+    for (const id of [...new Set(addIds)]) {
+      if (call.participants.has(id)) continue; // já está: no-op
+      if (!presence.has(id)) { unavailableParticipantIds.push(id); continue; }
+      if (id === me && isOperator && userCall.has(me))
+        detachFromCurrentCall(me, { byId: me, reason: "interrupted" });
+      if (userCall.has(id)) {
+        if (isOperator) {
+          pullIntoCall(me, id, call);
+          interruptedParticipants.push(publicUser(id));
+        } else {
+          busyParticipants.push(publicUser(id));
+          pushCallWaiting(me, id, "group", call.id);
+        }
+        continue;
+      }
+      addCallParticipant(call, id, { byId: me, reason: "added" });
+      pushCallEvent("call-started", call, {}, [id]);
+      pushCallEvent("call-updated", call, {},
+        callParticipantIds(call).filter((pid) => pid !== id));
+      pushStatus(id);
+    }
+    for (const id of [...new Set(removeIds)]) {
+      if (!call.participants.has(id)) {
+        unavailableParticipantIds.push(id);
+        continue;
+      }
+      leaveCall(call, id, "removed", { byId: me });
+    }
+    return send(res, 200, groupResponse(call,
+      busyParticipants.filter(Boolean), unavailableParticipantIds,
+      { interruptedParticipants: interruptedParticipants.filter(Boolean) }));
+  }
+
   // Chamada privada antiga central -> colaborador (alias interno:
   // sessão individual legada, com eventos private-* e campos
-  // operator/target). Continua só-operador; com as chamadas ligadas
-  // funciona também no modo message.
+  // operator/target). Alvo ocupado: a central PUXA (urgente
+  // implícito), mantendo os eventos legados + call-interrupted.
   if (route === "POST /api/v1/calls/private") {
     const { targetId } = await readBody(req);
     if (myRole !== "operator")
@@ -1463,8 +1915,18 @@ const server = http.createServer(async (req, res) => {
     if (!target) return fail(res, 404, "peer_offline", "colaborador não está na sala");
     if (targetId === me || target.role !== "collaborator")
       return fail(res, 400, "invalid_target", "o destino deve ser um colaborador");
+    const mine = currentCallOf(me);
+    const targetCall = currentCallOf(targetId);
+    if (mine && targetCall && mine.id === targetCall.id &&
+        mine.type === "individual" && mine.legacyPrivate)
+      return send(res, 200, { call: callSummary(mine),
+        interrupted: false, mode: "already" });
+    if (targetCall) {
+      const call = pullToNewIndividual(me, targetId, { legacyPrivate: true });
+      return send(res, 201, { call: callSummary(call),
+        interrupted: true, mode: "pull" });
+    }
     if (userCall.has(me)) return fail(res, 409, "operator_busy", "você já está em uma chamada");
-    if (userCall.has(targetId)) return fail(res, 409, "target_busy", "colaborador já está em chamada");
     const call = createCall({ type: "individual", starterId: me,
       participantIds: [me, targetId], legacyPrivate: true,
       operatorId: me, targetId });
@@ -1564,11 +2026,12 @@ const server = http.createServer(async (req, res) => {
   //   com o uso antigo; header X-Recipient-Name também vale).
   // - ?to=operator (ou ?scope=private sem to, sendo colaborador):
   //   PRIVADO do colaborador para a central.
-  // - ?to=<nome>&recado=1: RECADO AO ENTRAR — só central, só p/
-  //   colaborador nomeado (online/offline/conhecido ou não); não
-  //   expira p/ autoplay, toca ao entrar até ser ouvido.
-  // Privado é só central<->colaborador: colaborador para outro
-  // colaborador pelo nome é recusado (use o geral).
+  // - ?to=<nome>&recado=1: RECADO — central p/ colaborador nomeado
+  //   (online/offline; toca ao entrar) ou qualquer autenticado p/
+  //   pessoa online ocupada nomeada (represado até sair da chamada).
+  //   Não expira p/ autoplay, toca até ser ouvido.
+  // Privado comum é só central<->colaborador: colaborador para outro
+  // colaborador livre/offline pelo nome é recusado (use o geral).
   if (route === "POST /api/v1/messages") {
     const meIdentity = identityOf(me);
     const scopeParam = String(url.searchParams.get("scope") || "").trim().toLowerCase();
@@ -1594,20 +2057,63 @@ const server = http.createServer(async (req, res) => {
         !["0", "false", "nao", "não", "no"].includes(recadoRaw))
       return rejectRecipient(400, "invalid_recado",
         "recado deve ser 1 (recado ao entrar) ou ausente/0 (mensagem normal)");
+    // Recado (v1.3.0): central -> colaborador nomeado como antes
+    // (ao entrar, online/offline) E qualquer autenticado -> pessoa
+    // online OCUPADA nomeada (colaborador ou central), represado
+    // até sair da chamada. Fora disso, privado colaborador->
+    // colaborador continua recusado como antes.
+    let recadoResolved = false;
     if (wantsRecado) {
-      if (myRole !== "operator")
-        return rejectRecipient(403, "recado_operator_only",
-          "recado ao entrar é só da central para um colaborador nomeado; " +
-          "colaborador envia mensagem normal (?scope=general ou ?to=operator)");
-      if (wantsGeneral)
-        return rejectRecipient(400, "invalid_recado_recipient",
-          "recado ao entrar não pode ser geral; informe ?to=<nome do colaborador>&recado=1");
-      if (!toNormalized || toNormalized === "operator" || toNormalized === "central")
-        return rejectRecipient(400, "invalid_recado_recipient",
-          "recado ao entrar é para um colaborador nomeado: informe ?to=<nome>&recado=1 " +
-          "(não vale para a central nem sem destinatário)");
+      const invalidRecado = () => myRole !== "operator"
+        ? rejectRecipient(403, "recado_operator_only",
+          "recado só é permitido da central para um colaborador nomeado " +
+          "ou para uma pessoa online ocupada nomeada (toca ao sair da chamada)")
+        : rejectRecipient(400, "invalid_recado_recipient",
+          "recado é para uma pessoa nomeada: ?to=<nome>&recado=1 " +
+          "(colaborador, ou pessoa online ocupada); não pode ser geral");
+      if (wantsGeneral || !toNormalized) return invalidRecado();
+      // Identidades online com esse nome (sessões agrupadas).
+      const byIdentity = new Map();
+      for (const [id, p] of presence) {
+        if (id === me) continue;
+        const normalized = normalizeName(p.name);
+        const wanted = (toNormalized === "operator" || toNormalized === "central")
+          ? p.role === "operator" : normalized === toNormalized;
+        if (!wanted) continue;
+        const key = identityKey(p.role, normalized);
+        const entry = byIdentity.get(key) ||
+          { name: p.name, role: p.role, normalized, key, ids: [] };
+        entry.ids.push(id);
+        byIdentity.set(key, entry);
+      }
+      const identities = [...byIdentity.values()].map((entry) => ({
+        ...entry, busy: entry.ids.every((id) => userCall.has(id)),
+      }));
+      const busyIdentities = identities.filter((entry) =>
+        entry.busy && entry.key !== meIdentity.key);
+      let recipient = null;
+      if (busyIdentities.length === 1 &&
+          (identities.length === 1 ||
+            toNormalized === "operator" || toNormalized === "central"))
+        recipient = busyIdentities[0]; // recado ao ocupado nomeado
+      else if (myRole === "operator" &&
+          toNormalized !== "operator" && toNormalized !== "central" &&
+          identities.length <= 1 &&
+          identities.every((entry) => entry.role === "collaborator") &&
+          toNormalized !== meIdentity.normalized)
+        recipient = { name: toRaw, role: "collaborator", normalized: toNormalized };
+      if (!recipient || identityKey(recipient.role, recipient.normalized) === meIdentity.key)
+        return invalidRecado();
+      scope = "private";
+      recipientRole = recipient.role;
+      recipientName = recipient.name;
+      recipientNormalized = recipient.normalized;
+      recadoResolved = true;
     }
-    if (wantsGeneral) {
+    if (recadoResolved) {
+      // destino do recado já resolvido acima
+    } else if (wantsGeneral) {
+
       if (scopeParam === "private")
         return rejectRecipient(400, "invalid_recipient",
           "scope=private não combina com destino geral");
@@ -1691,7 +2197,7 @@ const server = http.createServer(async (req, res) => {
         type: "recado-created", startedAt: now.toISOString(),
         messageId: id, kind: "recado", scope,
         sender: { name: meIdentity.name, role: meIdentity.role },
-        recipient: { name: recipientName, role: "collaborator" },
+        recipient: { name: recipientName, role: recipientRole },
         createdAt: now.toISOString(), expiresAt: message.expiresAt,
       });
     const summary = messageSummaryFor(message, meIdentity);
@@ -1699,7 +2205,13 @@ const server = http.createServer(async (req, res) => {
     // está offline (ou entrar depois, no geral) pega na fila do join.
     // Resumo do ponto de vista do destinatário (kind/recado/myStatus/
     // autoplayEligible); p/ geral recém-criada vale p/ todos.
-    const onlineTargets = onlineRecipientIds(message);
+    const onlineTargets = onlineRecipientIds(message)
+      .filter((id) => !wantsRecado || !userCall.has(id));
+    if (wantsRecado && recipientNormalized)
+      summary.recadoHeld = identityBusy({
+        role: recipientRole, normalized: recipientNormalized,
+        key: identityKey(recipientRole, recipientNormalized),
+      });
     if (onlineTargets.length)
       pushEvent("voice-message-pending",
         { message: messageSummaryFor(message, identityOf(onlineTargets[0])) },
@@ -1785,7 +2297,8 @@ const server = http.createServer(async (req, res) => {
         lines.push([
           m.id, m.createdAt, m.sender.name, m.sender.role, m.scope,
           m.scope === "general" ? "(geral)"
-            : m.recipientRole === "operator" ? "(central)" : m.recipient,
+            : m.recipientRole === "operator" ? (m.recipient || "(central)")
+            : m.recipient,
           m.durationSec ?? "", m.sizeBytes, m.status,
           receipts.filter((r) => r.deliveredAt).map((r) => r.name).join(", "),
           receipts.filter((r) => r.playedAt).map((r) => r.name).join(", "),

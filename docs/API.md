@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.2.0
+# API do Sentinela XP (v1) — servidor v1.3.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -7,9 +7,12 @@ cliente de rádio usando só estas APIs. O servidor cuida de: entrada na
 sala, presença/status, **mensagens de voz gravadas** (geral e privado
 central↔colaborador, online ou offline, com receipts por destinatário;
 mensagem normal atrasada não toca sozinha — vira resumo de expiradas —
-e a central pode deixar **recado ao entrar** que toca mesmo dias depois),
-**chamadas em grupo e individual** (em qualquer modo, inclusive sem
-central) e do **relay da voz ao vivo** num WebSocket
+e a central pode deixar **recado ao entrar** que toca mesmo dias depois;
+qualquer um deixa **recado ao ocupado**, represado até sair da chamada),
+**chamadas em grupo selecionável e individual** (em qualquer modo,
+inclusive sem central; vários grupos simultâneos, status ocupado,
+chamada em espera discreta e **interrupção pela central**, que pode
+entrar em qualquer chamada ou puxar o alvo urgente) e do **relay da voz ao vivo** num WebSocket
 (`GET /api/v1/audio`) com PCM cru — sem WebRTC e sem TURN. Cada
 transmissão ao vivo e cada mensagem geram **registro consultável**
 (quem, quando, para quem, duração); gravar o áudio das transmissões
@@ -44,7 +47,7 @@ O cliente descobre tudo em **`GET /config`** — e o **`POST /join`
 devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
 
 ```json
-{ "version": "1.2.0",
+{ "version": "1.3.0",
   "protocolVersion": 2,
   "minSupportedProtocolVersion": 1,
   "communicationMode": "message",
@@ -53,7 +56,9 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
     "messageReplay": true, "offlineQueue": true,
     "liveAudio": true, "groupCall": true, "privateCall": true,
     "individualCall": true, "privateCalls": true, "audit": true,
-    "recadoAoEntrar": true, "expiredSummary": true },
+    "recadoAoEntrar": true, "expiredSummary": true,
+    "selectableGroupCall": true, "busyStatus": true,
+    "callWaiting": true, "operatorInterrupt": true, "busyRecado": true },
   "capabilities": { "voiceMessageMaxBytes": 2097152,
     "voiceMessageTtlMs": 86400000, "voiceMessageAutoplayTtlMs": 7200000,
     "voiceMessageRetentionMs": 604800000,
@@ -68,7 +73,10 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
     "messages": { "autoplayTtlMs": 7200000, "expiredSummary": true,
                   "recadoAoEntrar": true, "recadoAutoplay": true },
     "calls": { "group": true, "individual": true,
-               "autoJoinListen": true, "toggleTalk": true } },
+               "autoJoinListen": true, "toggleTalk": true,
+               "selectableParticipants": true, "busyStatus": true,
+               "callWaiting": true, "operatorInterrupt": true,
+               "busyRecado": true } },
   "negotiation": { "clientProtocolVersion": 2, "compatible": true,
     "updateRecommended": false, "updateRequired": false, "message": "..." },
   "audio": { "enabled": true, "forGeneralLive": false, "forCalls": true,
@@ -89,7 +97,11 @@ a tela a partir de `communicationMode`/`features`/`clientGuidance`
 (botão principal grava ou transmite, destinos oferecidos, duração
 máxima, autoplay com bipe, botões de chamada se
 `clientGuidance.calls`/`features.groupCall` estiverem ligados — se
-vierem `false`, esconda os botões). Mudanças futuras de backend
+vierem `false`, esconda os botões). As features v1.3.0
+(`selectableGroupCall`, `busyStatus`, `callWaiting`,
+`operatorInterrupt`, `busyRecado` e os equivalentes em
+`clientGuidance.calls`) são `true` com chamadas ligadas e `false`
+com `SENTINELA_CALLS=0`. Mudanças futuras de backend
 (limites, features novas, voltar ao ao vivo) chegam por esse snapshot.
 
 ### Negociação de versão de protocolo
@@ -125,16 +137,23 @@ Para mudar o backend sem refazer os clientes:
 - **Colaborador** (`role: "collaborator"`, padrão): entra com nome
   (+ PIN da sala se o servidor tiver `ROOM_PIN`). No modo mensagem,
   grava para o **geral** ou **privado para a central** e ouve o que
-  chega automaticamente. Pode iniciar chamada em grupo ou individual
-  (qualquer par) e ouve chamadas sem interagir; microfone mudo por
-  padrão, botão Falar/Parar por toque alternado só dentro da chamada.
+  chega automaticamente. Pode iniciar chamada em grupo (com
+  participantes selecionados) ou individual (qualquer par) e ouve
+  chamadas sem interagir; microfone mudo por padrão, botão Falar/Parar
+  por toque alternado só dentro da chamada. **Nunca interrompe**
+  ocupado: recebe `409 target_busy`, o ocupado recebe `call-waiting`
+  discreto e ele pode deixar **recado ao ocupado**.
   Nos modos ao vivo, ouve também o canal geral.
 - **Operador da central** (`role: "operator"`): entra com nome + senha
   própria (`password`), definida no servidor pela variável de ambiente
   `OPERATOR_PASSWORD`. Vê presença/status de todos, grava para o
   **geral** ou **privado para um colaborador pelo nome** (online ou
   offline), acompanha receipts/histórico, inicia chamada em
-  grupo/individual/privada e tem prioridade de floor nas chamadas.
+  grupo/individual/privada, tem prioridade de floor e **pode
+  interromper qualquer chamada**: entrar na chamada do alvo
+  (`join`), puxar o alvo p/ individual urgente (`pull`), puxar
+  ocupados selecionados p/ grupo e gerenciar participantes de
+  qualquer grupo.
   - **Se `OPERATOR_PASSWORD` não estiver definida, o papel operator fica
     indisponível** (`403 operator_unavailable`). Não existe senha padrão.
   - O operador não usa o PIN da sala; a senha dele é a credencial.
@@ -162,7 +181,8 @@ Para mudar o backend sem refazer os clientes:
    `audioAvailable` for `true`.
 7. Sai → `POST /leave` (ou para de mandar heartbeat/eventos por 20s).
 
-Chamadas (qualquer modo): `POST /calls/group` ou
+Chamadas (qualquer modo): `POST /calls/group` (com
+`participantIds` p/ selecionar quem entra) ou
 `POST /calls/individual` para iniciar; ao receber `call-started`,
 **entrar ouvindo automaticamente** — bipe, abrir o WebSocket `/audio`,
 autenticar (isso marca `audioReady` e emite `call-updated` aos
@@ -171,9 +191,13 @@ participantes) e mostrar quem está na chamada/quem fala/quem está sem
 só capture/envie PCM com `granted:true`), parar:
 `POST /calls/{id}/ptt/stop`. Sair: `POST /calls/{id}/leave`;
 encerrar: `POST /calls/{id}/end`. Ao encerrar, voltar ao modo
-mensagem (fechar o canal de áudio no modo `message`). Quem entrar na
-sala com grupo ativo já é participante: o resumo vem no campo `call`
-do `/join` (e do evento `connected`) — entre ouvindo do mesmo jeito.
+mensagem (fechar o canal de áudio no modo `message`) e tocar
+pendentes/recados represados (`voice-messages-pending`). Quem entra
+na sala **não** entra em grupo existente (grupo é de selecionados);
+`call` no `/join` só vem se já for participante (reconexão).
+Ocupado na presença traz `busy:true` (selo Ocupado, sem revelar
+participantes alheios); `call-waiting` é aviso discreto sem
+interromper áudio e `call-interrupted` é o aviso claro da central.
 
 Nos modos `live`/`hybrid`, some o fluxo geral ao vivo: abrir o
 WebSocket `/audio`, autenticar, `POST /ptt/start` com `granted:true`
@@ -186,18 +210,22 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
 3. Grava mensagem para o **geral** (`?scope=general`) ou **privado
    para um colaborador pelo nome** (`?to=<nome>`, online ou offline;
    nomes conhecidos em `GET /known-names`). Para deixar recado que
-   toca quando a pessoa entrar (mesmo dias depois):
-   `?to=<nome>&recado=1`.
+   toca quando a pessoa entrar (mesmo dias depois) ou sair da
+   chamada: `?to=<nome>&recado=1`.
 4. Recebe mensagens gerais e privadas dos colaboradores do mesmo
    jeito (fila no join + evento; toca automaticamente).
 5. Acompanha receipts em `GET /messages` (todas, com filtros) e nos
    eventos `voice-message-status`; exporta o histórico em
    `GET /messages?format=csv`. Pode cancelar enquanto ninguém ouviu.
-6. Chamadas: grupo (`POST /calls/group`), individual
-   (`POST /calls/individual`) ou privada legada
-   (`POST /calls/private`), fala com Falar/Parar, encerra
-   (`POST /calls/{id}/end`), consulta a auditoria (`GET /audit`,
-   inclui `callLog`).
+6. Chamadas: grupo selecionável (`POST /calls/group` com
+   `participantIds`; ocupado selecionado é puxado), individual
+   (`POST /calls/individual`: sem `urgent` entra na chamada do alvo
+   ocupado, com `urgent:true` puxa urgente) ou privada legada
+   (`POST /calls/private`, alvo ocupado é puxado), gerencia
+   participantes (`POST /calls/{id}/participants`), fala com
+   Falar/Parar, encerra (`POST /calls/{id}/end`), consulta a
+   auditoria (`GET /audit`, inclui `callLog` com seleção, mudanças
+   e interrupções).
 
 ## Mensagem de voz gravada — regras
 
@@ -263,23 +291,31 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
   `voice-messages-pending` e (aditivo) no `GET /messages`. O cliente
   mostra discreto ("N expiradas sem ouvir, de X") e **não toca** a
   fila velha.
-- **Recado ao entrar (`kind:"recado"`):**
-  `POST /messages?to=<nome>&recado=1` — **somente operador** para
-  **colaborador nomeado** (online, offline, conhecido ou não).
-  `recado=1` com `scope=general`/`to=general`, `to=operator`/`central`,
-  sem `to`, ou remetente colaborador → erro claro
-  (`400 invalid_recado_recipient` / `403 recado_operator_only`;
-  valor inválido de `recado` → `400 invalid_recado`; `recado=0` ou
-  ausente = normal). Recado é `scope:"private"`,
-  `recipientRole:"collaborator"`, `autoplayExpiresAt:null` e **não
-  expira p/ autoplay**: entra na fila `pending` ao entrar mesmo dias
-  depois, até ser ouvido (`played` tira da fila; vários recados tocam
-  uma vez cada, em ordem de criação). O áudio do recado **não é
-  apagado pelo sweep enquanto não ouvido e dentro da retenção**:
-  `expiresAt = createdAt + VOICE_MESSAGE_RETENTION_MS`. Isolamento
-  igual ao privado: só o destinatário recebe/baixa/confirma; terceiro
-  não vê. Cancelar: mesmas regras da normal. Auditoria:
-  `recado-created` e `recado-played` (ver "Auditoria").
+- **Recado (`kind:"recado"`):** `POST /messages?to=<nome>&recado=1`.
+  Dois casos, mesmo formato persistente (não expira p/ autoplay,
+  áudio retido até a retenção, toca até ser ouvido):
+  1. **Recado ao entrar** — central → colaborador nomeado (online,
+     offline, conhecido ou não), como antes: toca ao entrar mesmo
+     dias depois.
+  2. **Recado ao ocupado (v1.3.0)** — **qualquer autenticado** →
+     pessoa **online ocupada** nomeada (colaborador ou central;
+     `?to=operator&recado=1` vale se a central estiver ocupada).
+     Fica **represado**: não toca durante a chamada
+     (`autoplayEligible:false`, `recadoHeld:true` p/ o destinatário,
+     fora da fila `pending` enquanto ocupado, sem evento
+     `voice-message-pending` p/ a sessão ocupada) e toca automático
+     quando a pessoa **sair da chamada** (evento
+     `voice-messages-pending`) ou entrar de novo, até ser ouvido.
+  Fora desses casos continua recusado como antes: colaborador p/
+  colaborador livre/offline, recado geral, sem destinatário ou p/
+  si mesmo (`403 recado_operator_only` p/ colaborador,
+  `400 invalid_recado_recipient` p/ central; valor inválido de
+  `recado` → `400 invalid_recado`; `recado=0`/ausente = normal).
+  Recado é `scope:"private"` com `recipientRole` do destinatário
+  (`collaborator` ou `operator` nomeada) e `autoplayExpiresAt:null`.
+  Isolamento igual ao privado: só o destinatário nomeado
+  recebe/baixa/confirma; terceiro não vê. Cancelar: mesmas regras
+  da normal. Auditoria: `recado-created` e `recado-played`.
 - **Replay:** o áudio **não é apagado quando alguém ouve** (geral tem
   vários ouvintes). Fica disponível (`audioAvailable: true`) até
   **expirar** (TTL), ser **cancelado** ou a retenção purgar os
@@ -320,33 +356,100 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
   cliente web mostra um único botão de ouvir — no Android (foreground
   service) a reprodução é automática de verdade.
 
-## Chamadas em grupo e individual — regras (v1.1.0)
+## Chamadas em grupo e individual — regras (v1.3.0)
 
 Capacidade aditiva em **qualquer modo** (inclusive `message` sem
 central/PIN): qualquer autenticado inicia. `SENTINELA_CALLS=0`
 desliga (`403 calls_disabled`, features/guidance `false`). Uma chamada
-por pessoa por vez.
+por pessoa por vez, mas **vários grupos simultâneos** (subconjuntos
+diferentes) coexistem. Quem entra na sala **não** entra em grupo
+existente. Presença traz `busy:boolean` (em qualquer chamada) sem
+revelar participantes de chamada alheia; `status` continua
+`group`/`private`/`online`/`speaking`.
 
-- **Grupo** (`POST /calls/group`): inicia a sessão se não houver —
-  **todos os presentes são participantes** (exceto quem está em
-  individual, que fica isolado) — e quem entrar na sala durante a
-  chamada **entra ouvindo** (participante na hora; resumo no `call`
-  do `/join`). Se já houver grupo, retorna o existente (`200`; criação
-  é `201`) e entra nele quem ainda não é participante.
+- **Grupo selecionável** (`POST /calls/group` com
+  `{ "participantIds": ["ID", ...] }`): quem iniciou sempre entra;
+  só escolhidos online entram ouvindo. Não escolhidos não recebem
+  `call-started` nem áudio e seguem livres p/ mensagem. Resposta
+  `201 { call, busyParticipants:[publicUser],
+  unavailableParticipantIds:[...], canLeaveRecado:boolean,
+  interruptedParticipants:[publicUser] }`.
+  - Escolhido **ocupado** + quem inicia é **colaborador**: não entra,
+    vai em `busyParticipants` (`canLeaveRecado:true`) e recebe
+    `call-waiting { from, kind:"group", callId, message:"X está chamando" }`
+    discreto, sem interromper o áudio dele.
+  - Escolhido **ocupado** + quem inicia é **central**: é
+    **puxado/interrompido** p/ o grupo (sai da chamada anterior;
+    individual anterior encerra, grupo anterior continua sem ele),
+    com `call-interrupted {mode:"pull",...}` aos envolvidos e
+    auditoria. Vai em `interruptedParticipants`, não em
+    `busyParticipants`.
+  - Lista inválida: `400 invalid_participants`. Colaborador já em
+    chamada iniciando outro grupo: `409 caller_busy`. Central em
+    chamada pode iniciar grupo (sai da dela; selecionados da chamada
+    anterior são puxados).
+- **Grupo sem lista** (compatibilidade): sem grupo ativo, cria com
+  todos os presentes livres (`busyParticipants` = ocupados presentes,
+  que não entram). Se quem pede já está num grupo, retorna o dele
+  (`200`, mesmo formato). Com grupo(s) ativo(s): **central entra/
+  interrompe** o grupo existente mais antigo (`200`,
+  `interrupted:true, mode:"join"`; p/ outro grupo use lista);
+  **colaborador não convidado não entra à força**:
+  `409 group_in_progress` com `{busy:true, canLeaveRecado:true,
+  groupCount}` (sem `call-waiting`: ele não chamou uma pessoa) —
+  ele pode criar o próprio grupo com `participantIds`.
+- **Gerenciar participantes** (`POST /calls/{id}/participants` com
+  `{ "addIds":[...], "removeIds":[...] }`): só quem iniciou o grupo
+  ou a central (qualquer grupo, mesmo sem participar). Adicionar
+  livre: entra ouvindo (`call-started` p/ ele, `call-updated` p/ os
+  demais). Adicionar ocupado: colaborador gestor recebe
+  `busyParticipants` + `call-waiting` ao ocupado; central puxa/
+  interrompe. Remover: sai da sessão, recebe
+  `call-ended {reason:"removed", groupContinues:true}` (e recados
+  represados tocam), demais recebem `call-updated`; remover a si
+  mesmo por esta rota é `400 cannot_remove_self` (use `/leave`).
+  Resposta `{ call, busyParticipants, unavailableParticipantIds,
+  canLeaveRecado, interruptedParticipants }`. Erros:
+  `403 participants_not_allowed`, `400 invalid_call_type` (individual),
+  `400 invalid_participants`, `400 conflicting_participants`,
+  `404 call_not_found`. Mudanças ficam na auditoria
+  (`participantChanges`).
 - **Individual** (`POST /calls/individual` com `{ "toId": "..." }` ou
-  `{ "to": "Nome" }`): sessão só entre os dois (qualquer par neste
-  teste; central↔colaborador quando houver central). Se um dos dois já
-  estiver em chamada, `409 caller_busy`/`target_busy` com mensagem
-  clara. **Terceiro nunca recebe áudio nem eventos da sessão** — só o
-  status público `private` (ocupado). Nome com mais de uma sessão:
-  `409 ambiguous_target` (use `toId`); offline: `404 peer_offline`.
+  `{ "to": "Nome" }`, opcionais `urgent`/`interrupt` booleanos):
+  sessão só entre os dois (qualquer par). Alvo livre: como antes
+  (`201 {call}`). Já na mesma chamada: `200 {call,
+  interrupted:false, mode:"already"}` (central com `urgent` num grupo
+  puxa os dois p/ individual).
+  - Alvo **ocupado** + chamador **colaborador**: `409 target_busy`
+    com `{busy:true, target:publicUser, canLeaveRecado:true}` (no
+    topo e dentro de `error`); alvo recebe `call-waiting
+    {from, kind:"individual", message}` discreto, sem interromper
+    áudio. Colaborador **nunca** interrompe, mesmo com
+    `urgent/interrupt:true`.
+  - Alvo **ocupado** + **central sem `urgent`**: a central **entra**
+    na chamada atual do alvo (grupo ou individual), com
+    `call-interrupted {mode:"join", by, target, callId,
+    fromCallId, toCallId}` aos envolvidos e floor prioritário.
+    Se a central estava em outra chamada, sai dela primeiro (grupo
+    continua; individual encerra). Resposta `200 {call,
+    interrupted:true, mode:"join"}`.
+  - Alvo **ocupado** + **central com `urgent:true`** (ou
+    `interrupt:true`): **puxa** o alvo p/ nova individual com a
+    central; chamada anterior do alvo: grupo continua sem ele,
+    individual encerra; `call-interrupted {mode:"pull",...}` aos
+    envolvidos, `call-started` ao par, auditoria. Resposta
+    `201 {call, interrupted:true, mode:"pull"}`.
+  - Nome com mais de uma sessão: `409 ambiguous_target` (use `toId`);
+    offline: `404 peer_offline`; chamador ocupado (colaborador, ou
+    central p/ alvo livre sem urgência): `409 caller_busy`.
+    **Terceiro nunca recebe áudio nem eventos da sessão.**
 - **Resumo (summary)** em respostas e eventos:
   `{ "id", "type": "group"|"individual", "startedBy": {"id","name","role"},
   "startedAt", "participants": [{"id","name","role","audioReady"}],
-  "speaker": id|null }`. `GET /calls/current` devolve
-  `{ "call": summary|null }` da chamada de quem pede. O campo `call`
-  também vem no `/join`, `/heartbeat`, `/presence`, `/ptt` e no evento
-  `connected`.
+  "speaker": id|null, "selectedParticipantIds": [...] }`.
+  `GET /calls/current` devolve `{ "call": summary|null }` da chamada
+  de quem pede. O campo `call` também vem no `/join`, `/heartbeat`,
+  `/presence`, `/ptt` e no evento `connected`.
 - **Entrar ouvindo / prontidão:** ao receber `call-started`, o cliente
   abre o WS de áudio e autentica; o servidor marca `audioReady` do
   usuário, emite `call-updated` aos participantes e responde `ready`
@@ -367,10 +470,16 @@ por pessoa por vez.
   encerrar (grupo continua; quem saiu recebe `call-ended` com
   `reason: "left"` e `groupContinues: true`; grupo vazio encerra).
   Na individual, `leave` encerra. Participante comum tentando `end`
-  no grupo: `403 end_not_allowed`.
+  no grupo: `403 end_not_allowed`. Ao sair/encerrar, quem ficou livre
+  recebe pendentes/recados represados (`voice-messages-pending`).
 - **Eventos SSE:** `call-started`, `call-updated`, `call-floor`
-  (`{callId, speaker, call}`) e `call-ended` (`{call, reason}`) —
-  grupo: todos os participantes; individual: só o par.
+  (`{callId, speaker, call}`), `call-ended` (`{call, reason}`),
+  `call-waiting` (`{from, kind, callId?, message}` — só o ocupado,
+  discreto) e `call-interrupted` (`{mode:"join"|"pull", by, target,
+  callId, fromCallId, toCallId, message}` — envolvidos). Grupo:
+  participantes; individual: só o par. Quem é puxado recebe
+  `call-ended {reason:"interrupted"}` da chamada anterior e
+  `call-started` da nova; quem é removido, `reason:"removed"`.
 - **Áudio:** upgrade WS `/audio` permitido com chamadas ligadas mesmo
   em `mode=message`, mas o relay **só entrega dentro de sessão ativa**
   (ou floor geral nos modos live/hybrid); fora de chamada no modo
@@ -382,17 +491,20 @@ por pessoa por vez.
   `reason: "timeout"` e limpa o floor. Sair da sala: individual
   encerra (`peer-left`); grupo continua sem a pessoa.
 - **Auditoria:** início/fim de sessão no `callLog` (quem iniciou,
-  tipo, participantes, duração — exposto em `GET /audit` e
-  `GET /calls/history`, só operador) e cada transmissão na auditoria
-  com `scope: "group"|"individual"` e `callId`. Sem segredos; áudio só
-  com `RECORD_AUDIO=1`.
+  tipo, participantes, duração, `selectedParticipantIds`,
+  `participantChanges: [{at, action, user, by, reason}]` e
+  `interruptions: [{at, by, target, fromCallId, toCallId, mode}]` —
+  exposto em `GET /audit` e `GET /calls/history`, só operador) e cada
+  transmissão na auditoria com `scope: "group"|"individual"` e
+  `callId`. Sem segredos; áudio só com `RECORD_AUDIO=1`.
 - **Chamada privada antiga** (`POST /calls/private`, só operador para
-  colaborador): continua funcionando como alias interno — sessão
-  individual legada, com eventos `private-*`, campos
-  `operator`/`target`/`deliveredAt` no resumo, `scope: "private"` no
-  floor/auditoria e confirmação `POST /calls/{id}/delivered`. Com as
-  chamadas ligadas funciona também no modo `message`. Cliente antigo
-  sem capacidade de chamada só ignora os eventos novos.
+  colaborador): continua como alias interno — sessão individual
+  legada, eventos `private-*`, campos `operator`/`target`/
+  `deliveredAt`, `scope: "private"` e `POST /calls/{id}/delivered`.
+  **Alvo ocupado: a central puxa** (urgente implícito), mantendo os
+  eventos legados + `call-interrupted {mode:"pull"}`; resposta
+  `201 {call, interrupted:true, mode:"pull"}`. Com chamadas ligadas
+  funciona também no modo `message`.
 
 ## Canal de áudio (voz ao vivo pelo servidor)
 
@@ -537,15 +649,17 @@ Snapshot completo do modo/features/limites/orientações/negociação
 `OPERATOR_PASSWORD`; não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
-`{ "ok": true, "version": "1.2.0", "protocolVersion": 2,
+`{ "ok": true, "version": "1.3.0", "protocolVersion": 2,
 "communicationMode": "message", "callsEnabled": true }`
 
 ### GET /room — sala, quem está online e quem fala (sem token)
-`{ "room": {...}, "online": [{ "id", "name", "role", "status" }],
-"speaker": null, "communicationMode": "message" }`
+`{ "room": {...}, "online": [{ "id", "name", "role", "status",
+"busy", "audioReady" }], "speaker": null,
+"communicationMode": "message" }`
 `status`: `online`, `speaking`, `private` (em chamada individual —
 ocupado, sem revelar com quem) ou `group` (em chamada em grupo).
-Cada usuário traz `audioReady` (canal de áudio autenticado).
+`busy:true` = em qualquer chamada (selo Ocupado, sem participantes
+alheios). Cada usuário traz `audioReady` (canal de áudio autenticado).
 
 ### POST /join — entrar na sala (sem token)
 Colaborador: `{ "name": "Adriano", "pin": "1234", "protocolVersion": 2 }`
@@ -567,8 +681,9 @@ PIN/senha errados: `401`; 5 tentativas erradas bloqueiam o IP por
 ouvidas **dentro da validade de autoplay** + recados; vale também
 para a central), mais antigas primeiro — toque em sequência,
 automaticamente. `expiredSummary` = resumo das normais expiradas p/
-ele sem ouvir (não tocar; ver regras). `call` = resumo da chamada em grupo em
-andamento (quem entra já é participante e entra ouvindo) ou `null`;
+ele sem ouvir (não tocar; ver regras). `call` = resumo da sua chamada
+se já for participante (reconexão) ou `null` — entrar na sala **não**
+coloca ninguém em grupo existente;
 `privateCall` é o campo legado (só chamada privada antiga).
 `cursor` = ponto de partida dos eventos.
 
@@ -602,26 +717,53 @@ inicie uma chamada. Só ligue o microfone se `granted` for `true`.
 
 ### POST /ptt/stop — desligar a transmissão (geral ou da chamada)
 
-### POST /calls/group — iniciar/entrar na chamada em grupo
-Autenticado, qualquer papel/modo. Sem grupo ativo: cria com todos os
-presentes (exceto quem está em individual) → `201 { "call": summary }`.
-Com grupo ativo: retorna o existente → `200 { "call": summary }`
-(entrando nele quem ainda não é participante). Quem está em individual:
-`409 caller_busy`. Chamadas desligadas: `403 calls_disabled`.
+### POST /calls/group — iniciar chamada em grupo (selecionável)
+Autenticado, qualquer papel/modo.
+- Com `{ "participantIds": ["ID", ...] }`: só escolhidos online +
+  quem iniciou entram (vários grupos simultâneos) →
+  `201 { call, busyParticipants, unavailableParticipantIds,
+  canLeaveRecado, interruptedParticipants }`. Ocupado escolhido:
+  colaborador → `busyParticipants` + `call-waiting`; central →
+  puxado/interrompido p/ o grupo.
+- Sem lista (compatibilidade): sem grupo ativo, cria com todos os
+  presentes livres → `201` (mesmo formato). Já num grupo: retorna o
+  seu → `200`. Com grupo ativo: central entra/interrompe o mais
+  antigo → `200 {call, interrupted:true, mode:"join", ...}`;
+  colaborador não convidado → `409 group_in_progress`.
+Erros: `400 invalid_participants`, `409 caller_busy`,
+`409 group_in_progress`, `403 calls_disabled`.
 
 ### POST /calls/individual — chamada individual com uma pessoa
-`{ "toId": "ID" }` ou `{ "to": "Nome" }` → `201 { "call": summary }`.
+`{ "toId": "ID" }` ou `{ "to": "Nome" }`, opcionais
+`"urgent": true` / `"interrupt": true` (só têm efeito p/ central).
+Alvo livre → `201 {call}`. Alvo ocupado: colaborador →
+`409 target_busy {busy:true, target, canLeaveRecado:true}` +
+`call-waiting` ao alvo; central sem urgência **entra** na chamada do
+alvo → `200 {call, interrupted:true, mode:"join"}`; central urgente
+**puxa** o alvo → `201 {call, interrupted:true, mode:"pull"}`.
 Erros: `400 invalid_target`, `404 peer_offline`,
 `409 caller_busy`/`target_busy`/`ambiguous_target`,
 `403 calls_disabled`. Só o par recebe eventos/áudio.
 
+### POST /calls/{id}/participants — gerenciar participantes do grupo
+`{ "addIds": [...], "removeIds": [...] }`, só quem iniciou ou a
+central → `200 { call, busyParticipants, unavailableParticipantIds,
+canLeaveRecado, interruptedParticipants }`. Adicionar ocupado:
+colaborador gestor → `busyParticipants` + `call-waiting`; central →
+puxa. Remover: `call-ended {reason:"removed"}` p/ quem saiu.
+Erros: `403 participants_not_allowed`, `400 invalid_call_type`,
+`400 invalid_participants`, `400 cannot_remove_self`,
+`400 conflicting_participants`, `404 call_not_found`.
+
 ### POST /calls/private — central inicia chamada privada (legado, somente operador)
 `{ "targetId": "ID_DO_COLABORADOR" }` → `201 { "call": summary }`
-(sessão individual legada, com `operator`/`target`). Funciona em
-qualquer modo com chamadas ligadas.
+(sessão individual legada, com `operator`/`target`). **Alvo ocupado:
+puxa** (urgente implícito, eventos legados + `call-interrupted`) →
+`201 {call, interrupted:true, mode:"pull"}`. Funciona em qualquer
+modo com chamadas ligadas.
 Erros: `403 operator_only`, `403 calls_disabled`,
-`404 peer_offline`, `400 invalid_target`, `409 operator_busy` /
-`target_busy`.
+`404 peer_offline`, `400 invalid_target`, `409 operator_busy`
+(central em chamada chamando alvo livre).
 
 ### GET /calls/current — sua chamada atual, grupo ou individual (ou `{ "call": null }`)
 ### POST /calls/{id}/ptt/start e /ptt/stop — falar/parar dentro da chamada
@@ -645,8 +787,9 @@ formato. Destino na query (ver "Mensagem de voz gravada — regras"):
 - `?scope=general` — geral (qualquer autenticado)
 - `?to=<nome>` — privado da central p/ colaborador (ou header
   `X-Recipient-Name`)
-- `?to=<nome>&recado=1` — **recado ao entrar** (só central, só
-  colaborador nomeado; toca ao entrar mesmo dias depois)
+- `?to=<nome>&recado=1` — **recado**: central p/ colaborador
+  nomeado (toca ao entrar) ou qualquer autenticado p/ pessoa online
+  ocupada nomeada (represado; toca ao sair da chamada)
 - `?to=operator` — privado do colaborador p/ central
 
 Opcional: `&durationSec=12.5` (ou header `X-Duration-Sec`), guardado
@@ -665,8 +808,10 @@ com clamp no teto. Resposta `201`:
   "direction": "sent", "mine": true, "playedByMe": false } }
 ```
 Recado: `kind:"recado"`, `recado:true`, `scope:"private"`,
-`recipientRole:"collaborator"`, `autoplayExpiresAt:null`,
-`expiresAt = createdAt + retenção`.
+`recipientRole` do destinatário, `autoplayExpiresAt:null`,
+`expiresAt = createdAt + retenção`; p/ ocupado, `recadoHeld:true`
+na resposta e `autoplayEligible:false` p/ o destinatário enquanto
+estiver em chamada.
 Erros: `400 invalid_recipient` / `invalid_scope` / `empty_audio` /
 `invalid_recado` / `invalid_recado_recipient`,
 `403 private_recipient_not_allowed` / `recado_operator_only`,
@@ -678,7 +823,8 @@ Erros: `400 invalid_recipient` / `invalid_scope` / `empty_audio` /
 ### GET /messages/pending — sua fila de autoplay + resumo de expiradas
 `{ "messages": [...], "expiredSummary": {...} }`, mais antigas
 primeiro. É a mesma fila do `pendingMessages` do join (normal velha
-fora; recado dentro mesmo antigo).
+fora; recado dentro mesmo antigo — mas recado represado fica fora
+enquanto o destinatário estiver ocupado).
 
 ### GET /messages — recentes / histórico-auditoria
 Mais recentes primeiro; `{ "messages": [...], "total": N,
@@ -722,6 +868,15 @@ permissão: `403 cancel_not_allowed`. Apaga o áudio e emite
   "callLog": [{ "id": "...", "type": "group",
     "startedBy": { "id": "...", "name": "Eli", "role": "collaborator" },
     "participants": [{ "id": "...", "name": "Eli", "role": "collaborator" }],
+    "selectedParticipantIds": ["..."],
+    "participantChanges": [{ "at": "...", "action": "added",
+      "user": {"id":"...","name":"Maria","role":"collaborator"},
+      "by": {"id":"...","name":"Central","role":"operator"},
+      "reason": "interrupted" }],
+    "interruptions": [{ "at": "...",
+      "by": {"id":"...","name":"Central","role":"operator"},
+      "target": {"id":"...","name":"Maria","role":"collaborator"},
+      "fromCallId": "...", "toCallId": "...", "mode": "pull" }],
     "startedAt": "...", "endedAt": "...", "durationMs": 60000,
     "endReason": "ended-by-starter" }],
   "transmissions": [{ "id": "...", "startedAt": "...", "endedAt": "...",
@@ -743,20 +898,22 @@ Sem gravação: `404 recording_unavailable`.
 | type                      | campos                    | quem recebe        |
 |---------------------------|---------------------------|--------------------|
 | `connected`               | `speaker`, `call`, `privateCall`, `communicationMode`, `config`, `pendingMessages`, `expiredSummary` | você, ao abrir SSE |
-| `user-joined`             | `user {id,name,role,status,audioReady}` | todos (menos quem entrou) |
+| `user-joined`             | `user {id,name,role,status,busy,audioReady}` | todos (menos quem entrou) |
 | `user-left`               | `userId`, `reason`        | todos              |
-| `user-status`             | `user {id,name,role,status,audioReady}` | todos     |
+| `user-status`             | `user {id,name,role,status,busy,audioReady}` | todos     |
 | `floor`                   | `speaker` (ou null)       | todos (canal geral)|
 | `call-started`            | `call` (summary)          | participantes (grupo: todos; individual: só o par) |
 | `call-updated`            | `call` (summary)          | participantes      |
 | `call-floor`              | `callId`, `speaker`, `call` | participantes    |
-| `call-ended`              | `call`, `reason`          | participantes (quem saiu do grupo recebe o próprio, com `groupContinues`) |
+| `call-ended`              | `call`, `reason` (`left`/`removed`/`interrupted`/...) | participantes (quem saiu/removido/puxado recebe o próprio, com `groupContinues` no grupo) |
+| `call-waiting`            | `from`, `kind`, `callId` (grupo), `message` | só o ocupado (discreto, sem interromper áudio) |
+| `call-interrupted`        | `mode` (`join`/`pull`), `by`, `target`, `callId`, `fromCallId`, `toCallId`, `message` | envolvidos na interrupção da central |
 | `private-call-incoming`   | `call`                    | só o colaborador (legado) |
 | `private-call-started`    | `call`                    | só o operador (legado) |
 | `private-call-delivered`  | `call`                    | só o operador (legado) |
 | `private-floor`           | `callId`, `speaker`       | só o par (legado)  |
 | `private-call-ended`      | `call`, `reason`          | só o par (legado)  |
-| `voice-messages-pending`  | `messages`, `expiredSummary` | só você, ao entrar (também só com resumo, sem fila) |
+| `voice-messages-pending`  | `messages`, `expiredSummary` | só você, ao entrar e ao sair/encerrar chamada (pendentes/recados represados) |
 | `voice-message-pending`   | `message`                 | destinatários online |
 | `voice-message-status`    | `message` (com receipts)  | central + remetente |
 | `voice-message-cancelled` | `message`                 | destinatários + central + remetente |
@@ -776,6 +933,8 @@ Códigos: `invalid_name` (400), `invalid_role` (400),
 `invalid_target` (400), `invalid_format` (400),
 `invalid_recipient` (400), `invalid_scope` (400), `empty_audio` (400),
 `invalid_recado` (400), `invalid_recado_recipient` (400),
+`invalid_participants` (400), `invalid_call_type` (400),
+`cannot_remove_self` (400), `conflicting_participants` (400),
 `unauthorized` (401), `invalid_pin` (401),
 `invalid_operator_password` (401), `operator_unavailable` (403),
 `operator_only` (403), `not_participant` (403), `target_only` (403),
@@ -783,10 +942,12 @@ Códigos: `invalid_name` (400), `invalid_role` (400),
 `recado_operator_only` (403),
 `cancel_not_allowed` (403), `live_disabled` (403),
 `calls_disabled` (403), `end_not_allowed` (403),
+`participants_not_allowed` (403),
 `peer_offline` (404), `call_not_found` (404), `not_found` (404),
 `message_not_found` (404), `audit_not_found` (404),
 `recording_unavailable` (404), `operator_busy` (409),
-`caller_busy` (409), `target_busy` (409), `ambiguous_target` (409),
+`caller_busy` (409), `target_busy` (409, com `busy`/`target`/
+`canLeaveRecado`), `group_in_progress` (409), `ambiguous_target` (409),
 `already_played` (409), `already_cancelled` (409),
 `message_expired` (409 no cancel, 410 no download/confirmação),
 `message_unavailable` (410), `message_too_large` (413),
@@ -823,9 +984,10 @@ curl -X POST "http://localhost:3000/api/v1/messages?to=Maria%20Silva" \
   -H 'Authorization: Bearer TOKEN_DA_CENTRAL' \
   -H 'Content-Type: audio/webm' --data-binary @mensagem.webm
 
-# recado ao entrar (só central -> colaborador nomeado; toca ao entrar)
+# recado (central -> colaborador: toca ao entrar; qualquer um ->
+# pessoa ocupada nomeada: represado, toca ao sair da chamada)
 curl -X POST "http://localhost:3000/api/v1/messages?to=Maria%20Silva&recado=1" \
-  -H 'Authorization: Bearer TOKEN_DA_CENTRAL' \
+  -H 'Authorization: Bearer TOKEN' \
   -H 'Content-Type: audio/webm' --data-binary @recado.webm
 
 # fila (+ expiredSummary), baixar, confirmar ouvida, ouvir de novo (replay)
@@ -847,14 +1009,25 @@ curl -X POST http://localhost:3000/api/v1/messages/ID_DA_MENSAGEM/cancel \
 # escutar eventos
 curl -N "http://localhost:3000/api/v1/events?token=TOKEN"
 
-# chamada em grupo (qualquer autenticado, qualquer modo)
+# chamada em grupo selecionável (só escolhidos entram; sem corpo =
+# todos os presentes livres, compatibilidade)
 curl -X POST http://localhost:3000/api/v1/calls/group \
-  -H 'Authorization: Bearer TOKEN'
+  -H 'Authorization: Bearer TOKEN' -H 'Content-Type: application/json' \
+  -d '{"participantIds":["ID_DA_MARIA","ID_DO_ELI"]}'
 
-# chamada individual pelo nome (ou {"toId":"ID"})
+# gerenciar participantes do grupo (starter ou central)
+curl -X POST http://localhost:3000/api/v1/calls/ID_DA_CHAMADA/participants \
+  -H 'Authorization: Bearer TOKEN' -H 'Content-Type: application/json' \
+  -d '{"addIds":["ID_DO_ELI"],"removeIds":["ID_DA_MARIA"]}'
+
+# chamada individual pelo nome (ou {"toId":"ID"}); central p/ alvo
+# ocupado: sem urgent entra na chamada dele, com urgent puxa
 curl -X POST http://localhost:3000/api/v1/calls/individual \
   -H 'Authorization: Bearer TOKEN' -H 'Content-Type: application/json' \
   -d '{"to":"Maria Silva"}'
+curl -X POST http://localhost:3000/api/v1/calls/individual \
+  -H 'Authorization: Bearer TOKEN_DA_CENTRAL' -H 'Content-Type: application/json' \
+  -d '{"to":"Maria Silva","urgent":true}'
 
 # falar/parar dentro da chamada, sair, encerrar, chamada atual
 curl -X POST http://localhost:3000/api/v1/calls/ID_DA_CHAMADA/ptt/start \
@@ -910,11 +1083,19 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
   normal passada da validade de autoplay **não toca**: mostre o
   `expiredSummary` discreto e deixe ouvir manualmente na lista
   (`myStatus:"expirada"`). **Recado** (`kind:"recado"`) toca ao
-  entrar mesmo dias depois, com destaque "Recado da Central"; a
-  central deixa recado com `?to=<nome>&recado=1` se
-  `features.recadoAoEntrar`/`clientGuidance.messages` vierem ligados.
-- **Chamadas (qualquer modo):** botões de grupo e individual por
-  pessoa se `features.groupCall`/`clientGuidance.calls` ligados; ao
+  entrar mesmo dias depois, com destaque p/ quem deixou; recado ao
+  ocupado fica represado (`recadoHeld`) e chega em
+  `voice-messages-pending` ao sair da chamada — toque então, nunca
+  durante. Deixe recado com `?to=<nome>&recado=1` se
+  `features.busyRecado`/`clientGuidance.calls.busyRecado` ligados.
+- **Chamadas (qualquer modo):** botões de grupo (com seleção de
+  participantes, selo Ocupado; central avisada de que interrompe
+  ocupados selecionados) e individual por pessoa se
+  `features.groupCall`/`clientGuidance.calls` ligados; ocupado
+  mostra Ocupado (`busy`), colaborador chamando ocupado vê
+  ocupado + deixar recado, central escolhe Entrar/Puxar urgente/
+  Recado; `call-waiting` discreto, `call-interrupted` claro;
+  starter/central gerencia participantes durante o grupo. Ao
   receber `call-started` (ou `call` no join/`connected`), bipe +
   abrir o WebSocket `/audio` e autenticar para confirmar
   `audioReady`, ouvindo automaticamente com o microfone mudo. Mostrar

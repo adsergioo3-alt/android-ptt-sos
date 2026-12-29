@@ -1,4 +1,4 @@
-// Chamadas em grupo e individual (v1.1.0): capacidade aditiva no
+// Chamadas em grupo e individual: capacidade aditiva no
 // modo message (padrão, sem central para iniciar), isolamento no
 // servidor, floor um por vez com prioridade do operador, audioReady
 // no handshake, frame fora de chamada rejeitado e volta ao normal
@@ -181,8 +181,12 @@ test("config: chamadas ligadas no modo message, guidance completa", async () => 
   assert.equal(json.features.liveAudio, true); // canal p/ chamada
   assert.equal(json.audio.forGeneralLive, false);
   assert.equal(json.audio.forCalls, true);
-  assert.deepEqual(json.clientGuidance.calls,
-    { group: true, individual: true, autoJoinListen: true, toggleTalk: true });
+  assert.deepEqual(json.clientGuidance.calls, { group: true, individual: true, autoJoinListen: true, toggleTalk: true,
+    selectableParticipants: true, busyStatus: true, callWaiting: true,
+    operatorInterrupt: true, busyRecado: true });
+  for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
+      "operatorInterrupt", "busyRecado"])
+    assert.equal(json.features[f], true, f);
 });
 
 test("grupo: todos entram ouvindo, áudio p/ todos, floor um por vez, sair/encerrar", async () => {
@@ -280,10 +284,14 @@ test("grupo: todos entram ouvindo, áudio p/ todos, floor um por vez, sair/encer
   assert.equal(busy.status, 409);
   assert.equal(busy.json.error.code, "target_busy");
 
-  // Quem entra na sala durante o grupo entra ouvindo (call no join).
+  // Quem entra na sala durante o grupo NÃO entra automaticamente
+  // (v1.3.0: grupo é de selecionados); segue livre p/ mensagem.
   const d = await join("Duda Grupo");
-  assert.equal(d.call?.id, summary.id);
-  assert.ok(d.call.participants.some((u) => u.id === d.user.id));
+  assert.equal(d.call, null);
+  assert.equal(d.peers.find((u) => u.id === a.user.id).busy, true);
+  const currentAfterJoin = await call("/calls/current", { token: a.token });
+  assert.ok(!currentAfterJoin.json.call.participants
+    .some((u) => u.id === d.user.id));
 
   // Participante comum não encerra p/ todos; quem iniciou, sim.
   const endDenied = await call(`/calls/${summary.id}/end`,
@@ -293,12 +301,15 @@ test("grupo: todos entram ouvindo, áudio p/ todos, floor um por vez, sair/encer
   const ended = await call(`/calls/${summary.id}/end`,
     { method: "POST", token: a.token });
   assert.equal(ended.json.ok, true);
-  for (const u of [a, b, d]) {
+  for (const u of [a, b]) {
     assert.equal((await call("/calls/current", { token: u.token })).json.call, null);
     const ev = await poll(u);
     assert.ok(ev.json.events.some((e) =>
       e.type === "call-ended" && e.call.id === summary.id));
   }
+  // Duda, que não era do grupo, não recebeu o fim da chamada alheia.
+  const evD = await poll(d);
+  assert.ok(!evD.json.events.some((e) => e.type.startsWith("call-")));
   // Voltou ao normal: floor geral continua desligado no modo message.
   const ptt = await call("/ptt/start", { method: "POST", token: a.token });
   assert.deepEqual([ptt.json.granted, ptt.json.code], [false, "live_disabled"]);

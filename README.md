@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.2.0
+# Sentinela XP 📻 — v1.3.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
@@ -36,23 +36,38 @@ Contrato completo em [`docs/API.md`](docs/API.md).
 
 Trocar o modo é só mudar a variável de ambiente e reiniciar/redeployar.
 
-## Chamadas em grupo e individual (v1.1.0)
+## Chamadas: grupo selecionável, ocupado e interrupção da central (v1.3.0)
 
 Capacidade **aditiva sobre qualquer modo** — inclusive `message` sem
-central/PIN: qualquer pessoa autenticada inicia **chamada em grupo**
-(todos os presentes entram ouvindo automaticamente; quem entra na sala
-durante a chamada entra ouvindo) ou **chamada individual** com outra
-pessoa da sala (só o par recebe eventos e áudio; terceiro só vê o
-status ocupado). Dentro da chamada, falar é por toque alternado
-(Falar/Parar), um por vez, com prioridade da central quando houver
-operador. O resumo da chamada mostra quem está nela, quem fala e quem
-está **sem áudio pronto** (`audioReady`, confirmado no handshake do
-canal de áudio). Encerrar/sair volta ao modo mensagem. Desligável com
-`SENTINELA_CALLS=0`. A chamada privada antiga da central continua
-funcionando como alias. Contrato completo em `docs/API.md`.
+central/PIN: qualquer pessoa autenticada inicia **chamada em grupo
+com participantes selecionados** (só escolhidos entram ouvindo;
+vários grupos simultâneos; quem entra na sala não entra em grupo
+existente; sem lista, compatibilidade = todos os presentes livres)
+ou **chamada individual** com outra pessoa da sala (só o par recebe
+eventos e áudio; terceiro só vê `busy`/Ocupado, sem participantes
+alheios). Starter/central gerencia participantes durante o grupo
+(adicionar/remover).
 
-Mãos livres/VOX é foco do cliente Android; no web o falar é por toque
-manual de propósito (microfone só captura transmitindo).
+**Ocupado:** colaborador chamando ocupado recebe `409 target_busy`,
+o ocupado recebe `call-waiting` discreto (sem interromper o áudio) e
+pode receber **recado ao ocupado**, represado até sair da chamada.
+Colaborador nunca interrompe. **A central pode interromper qualquer
+chamada:** entra na chamada do alvo (`join`), puxa o alvo urgente
+p/ individual (`pull`), puxa ocupados selecionados p/ grupo e a
+privada legada também puxa — sempre com `call-interrupted` aos
+envolvidos e auditoria (`selectedParticipantIds`,
+`participantChanges`, `interruptions` no `callLog`, só operador).
+
+Dentro da chamada, falar é por toque alternado (Falar/Parar), um por
+vez, com prioridade da central. O resumo mostra quem está nela, quem
+fala e quem está **sem áudio pronto** (`audioReady`). Encerrar/sair
+volta ao modo mensagem e toca recados represados. Desligável com
+`SENTINELA_CALLS=0` (features v1.3.0 acompanham). Contrato completo
+em `docs/API.md`.
+
+Mãos livres/VOX é foco do Android; no web há toggle simples dentro
+de chamada/ao vivo (monitora o nível e fala/para sozinho) e, fora
+disso, o falar é por toque (microfone só captura transmitindo).
 
 ## O que o backend faz
 
@@ -66,14 +81,15 @@ manual de propósito (microfone só captura transmitindo).
   online ou offline, com confirmação entregue/ouvida, cancelamento
   enquanto ninguém ouviu, validade do áudio (`VOICE_MESSAGE_TTL_MS`,
   padrão 24 h) e retenção do histórico configurável.
-- **Mensagem atrasada x recado ao entrar (v1.2.0)**: normal não ouvida
-  só toca sozinha dentro da validade de autoplay
-  (`VOICE_MESSAGE_AUTOPLAY_TTL_MS`, padrão 2 h); depois sai da fila
-  daquele destinatário, aparece no resumo de expiradas ao entrar e
-  continua ouvível manualmente no histórico enquanto o áudio existir.
-  A central pode deixar **recado** (`?to=<nome>&recado=1`, botão
-  "Recado" por pessoa no web): não expira p/ autoplay, toca sozinho
-  quando o colaborador entrar — mesmo dias depois — até ser ouvido.
+- **Mensagem atrasada x recado**: normal não ouvida só toca sozinha
+  dentro da validade de autoplay (`VOICE_MESSAGE_AUTOPLAY_TTL_MS`,
+  padrão 2 h); depois sai da fila daquele destinatário, aparece no
+  resumo de expiradas ao entrar e continua ouvível manualmente no
+  histórico enquanto o áudio existir. **Recado**
+  (`?to=<nome>&recado=1`, botão "Recado" por pessoa no web): central
+  p/ colaborador toca ao entrar mesmo dias depois; qualquer um p/
+  pessoa **ocupada** fica represado e toca ao sair da chamada — até
+  ser ouvido, sem expirar p/ autoplay.
 - **Auditoria**: cada mensagem e cada transmissão ao vivo geram registro
   consultável pela central (quem, para quem, quando, duração, resultado),
   com exportação CSV. **Gravação do áudio desligada por padrão**
@@ -81,11 +97,19 @@ manual de propósito (microfone só captura transmitindo).
   produção, avalie consentimento e legislação trabalhista/LGPD.
 - **Logs sem segredos**: PIN, senha da central e token de sessão nunca
   aparecem em log.
-- **Cliente web incluído** em `public/`: colaborador e central slim,
-  botão de falar proporcional com toque alternado (um toque grava/
-  transmite, o próximo para), botões de chamada em grupo e individual
-  por pessoa (escondidos se o servidor desligar as chamadas), tema
-  escuro/compacto, modal de logs 📋 e selo de versão vindo do servidor.
+- **Cliente web incluído** em `public/`, **com a cara do app
+  Android**: fundo azul-marinho, laranja destaque, verde livre, azul
+  no PTT; login enxuto (ícone circular, título+versão, status do
+  servidor, Colaborador/Central, ENTRAR laranja); sala PTT (topo com
+  sala/versão/nome/sair, faixa de estado do canal, mensagens em
+  cartões mais recentes no topo alternando com participantes no
+  mesmo espaço, botão circular azul **TOQUE P/ FALAR** fixo — verde
+  transmitindo, vermelho gravando — e só três ações secundárias:
+  Grupo, Mãos livres e Participantes). Seleção de grupo, gerenciar
+  participantes, ocupado/aguardando, central entrando/puxando,
+  recados, autoplay/fila/resumo e auditoria da central recolhida.
+  No computador, duas colunas mensagens+participantes. Modal de
+  logs 📋 e selo de versão vindo do servidor.
 - **Sem banco de dados e sem dependências**: Node.js puro; estado em
   JSON e arquivos em `data/` (defina `SENTINELA_DATA_DIR` se quiser outro
   lugar). Em hospedagem com disco efêmero (ex.: Render free), mensagens
