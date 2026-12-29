@@ -1,4 +1,4 @@
-/* Sentinela XP web v1.3.2 — mesma cara do app Android: fundo
+/* Sentinela XP web v1.3.3 — mesma cara do app Android: fundo
    azul-marinho escuro, laranja destaque, verde livre/online, azul
    no botão PTT, cartões arredondados, tipografia forte e limpa. */
 :root {
@@ -38,7 +38,7 @@ body {
     linear-gradient(180deg, var(--bg-soft), var(--bg));
   display: grid; place-items: start center; padding: 16px 12px 24px;
 }
-main.appShell { width: min(560px, 100%); }
+main.appShell { width: min(560px, 100%); display: flex; flex-direction: column; min-height: calc(100dvh - 40px); }
 button { cursor: pointer; border: 0; border-radius: 13px; font: inherit; transition: transform .14s ease, box-shadow .14s ease, background .14s ease, opacity .14s ease; }
 button:active { transform: translateY(1px) scale(.99); }
 button:focus-visible, input:focus-visible { outline: 3px solid rgba(249,115,22,.45); outline-offset: 2px; }
@@ -108,7 +108,14 @@ html[data-theme="light"] .serverPill { color: var(--green-dark); }
 .toolBtn { background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); padding: 8px 13px; font-size: 13px; font-weight: 800; }
 
 /* ---------- SALA PTT (como o app) ---------- */
-#radioBox { padding-bottom: 248px; }
+#radioBox { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#radioBox[hidden] { display: none; }
+.roomScroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px 2px 12px; scrollbar-gutter: stable; }
+.bottomBar {
+  flex: 0 0 auto; margin-top: 10px; padding: 10px;
+  border: 1px solid var(--line); border-radius: 22px; background: var(--surface);
+  box-shadow: var(--shadow);
+}
 .roomHeader { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .roomTitle { flex: 1; min-width: 0; }
 .roomTitle h1 { margin: 0; font-size: 24px; font-weight: 900; letter-spacing: -.03em; }
@@ -330,28 +337,21 @@ html[data-theme="light"] #expiredSummary { color: #92400e; }
 #sentMessages button { background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); }
 #auditBtn { flex: 1; background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); padding: 10px; font-size: 13.5px; font-weight: 850; margin-top: 8px; }
 
-/* Três ações secundárias + PTT circular fixo (como o app) */
+/* Três ações secundárias + PTT em barra integrada (sem flutuar) */
 .secondaryActions {
-  position: fixed; left: 50%; transform: translateX(-50%); bottom: 196px; z-index: 44;
-  width: min(560px, calc(100% - 24px));
-  display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 9px;
+  display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 9px; margin-bottom: 10px;
 }
 .secondaryActions button {
   display: grid; justify-items: center; gap: 1px; padding: 10px 6px 8px;
-  background: var(--surface); color: var(--ink); border: 1px solid var(--line);
-  border-radius: 17px; font-size: 19px; font-weight: 850; box-shadow: var(--shadow);
+  background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 17px; font-size: 19px; font-weight: 850;
 }
 .secondaryActions button span { font-size: 12.5px; }
 .secondaryActions button[aria-pressed="true"] { border-color: var(--green); background: rgba(34,197,94,.15); color: #4ade80; }
 html[data-theme="light"] .secondaryActions button[aria-pressed="true"] { color: var(--green-dark); }
-.pttDock {
-  position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 45;
-  width: min(560px, calc(100% - 24px)); display: grid; justify-items: center; gap: 8px;
-  pointer-events: none;
-}
+.pttDock { display: grid; justify-items: center; gap: 8px; }
 #pttBtn {
-  pointer-events: auto;
-  width: 168px; height: 168px; border-radius: 50%;
+  width: 148px; height: 148px; border-radius: 50%;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
   padding: 18px; color: #fff; text-align: center;
   background: radial-gradient(circle at 35% 30%, #3b82f6, var(--blue) 55%, var(--blue-dark));
@@ -378,7 +378,7 @@ html[data-theme="light"] .secondaryActions button[aria-pressed="true"] { color: 
   50% { box-shadow: 0 20px 44px rgba(0,0,0,.4), 0 0 0 16px rgba(255,255,255,.04); }
 }
 #cancelMessageBtn {
-  pointer-events: auto; background: var(--surface); color: var(--ink);
+  background: var(--surface-soft); color: var(--ink);
   border: 1px solid var(--line); padding: 9px 15px; font-size: 13.5px; font-weight: 850;
 }
 #pttHint { display: none; }
@@ -424,16 +424,18 @@ html[data-theme="light"] .secondaryActions button[aria-pressed="true"] { color: 
   .roomMain { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; align-items: start; }
   .viewTabs { display: none; }
   #messagePanel, #participantsPanel { display: block !important; }
-  .secondaryActions, .pttDock { width: min(1060px, calc(100% - 24px)); }
 }
 @media (max-width: 560px) {
   body { padding: 10px 10px 20px; }
   #joinBox { margin-top: 2vh; padding: 22px 16px 16px; border-radius: 24px; }
   .brandMark { width: 72px; height: 72px; font-size: 36px; }
   .livePill { display: none; }
-  #pttBtn { width: 156px; height: 156px; }
-  .secondaryActions { bottom: 182px; }
-  #radioBox { padding-bottom: 232px; }
+  #pttBtn { width: 132px; height: 132px; }
+  #pttLabel { font-size: 17px; }
+  .bottomBar { padding: 8px; border-radius: 19px; }
+  .secondaryActions { gap: 7px; margin-bottom: 8px; }
+  .secondaryActions button { padding: 8px 4px 7px; font-size: 17px; }
+  .secondaryActions button span { font-size: 11.5px; }
   #logsModal, #auditModal { padding: 12px; max-height: 94vh; }
   #logsView { font-size: 11.5px; min-height: 200px; }
   .logsAuto { margin-left: 0; }

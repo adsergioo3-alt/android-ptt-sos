@@ -16,7 +16,7 @@ test("botão circular azul como o app, com estados verde/vermelho", () => {
   assert.match(html, /id="pttLabel">TOQUE P\/ FALAR</);
   assert.match(html, /id="pttSub">um toque liga · outro desliga</);
   assert.match(html, /id="speakerBanner"/);
-  assert.match(css, /#pttBtn \{[^}]*width: 168px; height: 168px; border-radius: 50%;/s);
+  assert.match(css, /#pttBtn \{[^}]*width: 148px; height: 148px; border-radius: 50%;/s);
   assert.match(css, /#pttBtn\.transmitting/); // verde transmitindo
   assert.match(css, /#pttBtn\.recording/);    // vermelho gravando
   assert.match(app, /"FALANDO"/);
