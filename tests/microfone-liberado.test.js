@@ -17,10 +17,11 @@ test("getUserMedia só existe dentro de requestMicStream", () => {
   assert.match(app, /async function requestMicStream\(reason\)/);
 });
 
-test("login/entrada NÃO pede microfone (ouvir não precisa dele)", () => {
-  assert.doesNotMatch(app, /permissão ao entrar na sala/);
-  assert.doesNotMatch(app, /const probe = await requestMicStream/);
-  assert.match(app, /NÃO pede microfone no login\/entrada/);
+test("entrada sonda permissão como a web antiga, mas sem bloquear", () => {
+  assert.match(app, /const probe = await requestMicStream\("permissão ao entrar na sala"\)/);
+  assert.match(app, /if \(probe\) stopMicStream\(probe,/);
+  assert.match(app, /Entrada sem microfone: segue ouvindo/);
+  assert.doesNotMatch(app, /if \(!probe\)\s*return alert/);
 });
 
 test("falha de microfone vira aviso não bloqueante, sem alert", () => {

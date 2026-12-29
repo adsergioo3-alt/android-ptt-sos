@@ -1,4 +1,4 @@
-// Cliente web Sentinela XP v1.3.1, com a cara do app Android
+// Cliente web Sentinela XP v1.3.2, com a cara do app Android
 // (login enxuto, sala PTT, mensagens/participantes): modo dirigido pelo
 // servidor (GET /config + snapshot do /join). No modo "message"
 // (padrão) o botão principal grava mensagem de voz por toque
@@ -2088,12 +2088,18 @@ $("joinBtn").onclick = async () => {
   const role = selectedRole();
   if (!(await configReady)) await loadConfig().catch(() => {});
   logInfo(`Entrando na sala como ${name} (${role === "operator" ? "central" : "colaborador"})…`);
-  // NÃO pede microfone no login/entrada: ouvir mensagens e chamadas
-  // não precisa dele (importante em WebView2/Conecta Hub, onde o
-  // hospedeiro pode negar). A captura só acontece ao tocar para
-  // falar/gravar ou ligar mãos livres; se falhar, vira aviso não
-  // bloqueante e a pessoa continua na sala ouvindo.
-  hideMicNotice();
+  // Fluxo antigo que funcionava no WebView2 do Conecta Hub: sondar a
+  // permissão do microfone na entrada (dispara o PermissionRequested
+  // do hospedeiro e deixa o primeiro PTT pronto), liberando o
+  // dispositivo em seguida. Diferença p/ a antiga: se negar, NÃO
+  // bloqueia mais a entrada — ouvir mensagens/chamadas não precisa
+  // de microfone; vira aviso não bloqueante dentro da sala.
+  // (A regressão era de origem: a permissão estava concedida para
+  // sentinella-gazi.onrender.com; sentinela-xp.onrender.com é outra
+  // origem e o hospedeiro ainda não liberou.)
+  const probe = await requestMicStream("permissão ao entrar na sala");
+  if (probe) stopMicStream(probe, "permissão concedida; só captura ao transmitir");
+  else logWarn("Entrada sem microfone: segue ouvindo; falar/gravar pede de novo.");
   setMic(false);
   beep([440]); // desbloqueia o áudio do navegador já no clique de entrar
 

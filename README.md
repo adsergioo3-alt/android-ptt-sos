@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.3.1
+# Sentinela XP 📻 — v1.3.2
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
@@ -189,3 +189,14 @@ Observações:
   falta de HTTPS ou nenhum dispositivo.
 - Não use `--use-fake-ui-for-media-stream` em produção: ele aprova
   tudo para qualquer site aberto no mesmo WebView2.
+
+> **Nota de regressão (v1.3.1/v1.3.2):** o fluxo de microfone da web
+> nova era idêntico ao da antiga (sondagem de permissão na entrada,
+> mesmas constraints `echoCancellation/noiseSuppression/autoGainControl`,
+> mesmo AudioWorklet). O que mudou foi a **origem**: a permissão estava
+> concedida no WebView2 para `sentinella-gazi.onrender.com`; o XP roda
+> em `sentinela-xp.onrender.com`, origem nova que o hospedeiro ainda
+> não liberou — por isso o erro só apareceu no XP. Correção: a
+> sondagem continua (para disparar o `PermissionRequested`), mas
+> negar não bloqueia mais a entrada; e o trecho C# acima deve liberar
+> a nova origem.
