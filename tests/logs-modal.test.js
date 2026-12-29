@@ -27,11 +27,11 @@ test("buffer circular de 300 entradas com horário e nível", () => {
   assert.match(app, /\[info\]|\[aviso\]|\[erro\]|logMsg\("info"|logMsg\("aviso"|logMsg\("erro"/);
 });
 
-test("eventos de diagnóstico são registrados (SSE, floor, áudio WS, privado)", () => {
+test("eventos de diagnóstico são registrados (SSE, floor, áudio WS, chamada)", () => {
   for (const trecho of ["SSE conectado", "SSE caiu", "Floor geral", "floor concedido",
     "floor negado", "Áudio WS conectado", "Áudio WS pronto", "Áudio WS caiu",
     "Ouvindo", "Fim da transmissão", "jitter",
-    "Microfone aberto", "Microfone mudo", "Chamada privada", "getUserMedia falhou",
+    "Microfone aberto", "Microfone mudo", "Chamada ", "sem áudio pronto", "getUserMedia falhou",
     "autoplay bloqueado"])
     assert.ok(app.includes(trecho), trecho);
 });

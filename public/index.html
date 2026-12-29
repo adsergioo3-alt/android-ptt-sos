@@ -44,6 +44,23 @@
         <p id="privateText"></p>
         <button id="endCallBtn">Encerrar chamada privada</button>
       </div>
+      <section id="callPanel" hidden>
+        <div class="sectionHead">
+          <h2>Chamadas</h2>
+          <span class="sectionNote">entra ouvindo · toque para falar</span>
+        </div>
+        <button id="groupCallBtn" type="button">📞 Chamada em grupo</button>
+        <div id="callBox" hidden>
+          <p id="callText"></p>
+          <ul id="callParticipants"></ul>
+          <div class="row callActions">
+            <button id="callTalkBtn" type="button" aria-pressed="false">🎙️ Falar</button>
+            <button id="callLeaveBtn" type="button" hidden>Sair</button>
+            <button id="callEndBtn" type="button" hidden>Encerrar</button>
+          </div>
+          <p class="hint" id="callHint">Você já está ouvindo. Um toque em Falar liga o microfone; outro toque para.</p>
+        </div>
+      </section>
       <div id="voiceBox" hidden>
         <p id="voiceText"></p>
         <button id="playVoiceBtn" hidden>▶️ Ouvir mensagens</button>

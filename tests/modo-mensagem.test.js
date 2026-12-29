@@ -1,6 +1,7 @@
-// Modo mensagem de voz (v1.0.0): escopos geral/privado, receipts por
-// destinatário, fila offline, replay, contrato dirigido pelo servidor
-// (config/negociação/modo) e recusa do ao vivo no modo message.
+// Modo mensagem de voz (v1.0.0; chamadas v1.1.0): escopos
+// geral/privado, receipts por destinatário, fila offline, replay,
+// contrato dirigido pelo servidor (config/negociação/modo), recusa
+// do geral ao vivo no modo message e chamadas ligadas nele.
 // SENTINELA_MODE não é definido aqui de propósito: o padrão tem que
 // ser "message". A virada para hybrid é testada no fim, via env.
 const { test, before, after } = require("node:test");
@@ -65,10 +66,18 @@ test("config: modo message padrão, features, orientações e negociação", asy
   assert.equal(plain.json.features.voiceMessages, true);
   assert.equal(plain.json.features.generalMessages, true);
   assert.equal(plain.json.features.privateMessages, true);
-  assert.equal(plain.json.features.liveAudio, false);
-  assert.equal(plain.json.features.privateCalls, false);
+  // Chamadas ligadas por padrão mesmo no modo message (v1.1.0):
+  // liveAudio reflete o canal disponível para chamada.
+  assert.equal(plain.json.features.liveAudio, true);
+  assert.equal(plain.json.features.groupCall, true);
+  assert.equal(plain.json.features.privateCall, true);
+  assert.equal(plain.json.features.privateCalls, true);
   assert.equal(plain.json.features.audit, true);
-  assert.equal(plain.json.audio.enabled, false);
+  assert.equal(plain.json.audio.enabled, true);
+  assert.equal(plain.json.audio.forGeneralLive, false);
+  assert.equal(plain.json.audio.forCalls, true);
+  assert.deepEqual(plain.json.clientGuidance.calls,
+    { group: true, individual: true, autoJoinListen: true, toggleTalk: true });
   assert.equal(plain.json.audio.transport, "websocket"); // campo antigo preservado
   assert.equal(plain.json.clientGuidance.primaryAction, "record-message");
   assert.equal(plain.json.clientGuidance.recordToggle, true);
@@ -346,47 +355,82 @@ test("outra central não baixa áudio de privado alheio (só metadados)", async 
   await call("/leave", { method: "POST", token: opB.token });
 });
 
-test("modo message recusa o ao vivo; hybrid reativa sem novo cliente", async () => {
+test("modo message: geral ao vivo recusado, chamadas funcionam; hybrid reativa o geral", async () => {
   const op = await joinOperator();
   const ivan = await join("Ivan Modo");
 
-  // PTT não concede, com código próprio (contrato granted preservado).
+  // PTT geral não concede, com código próprio (contrato granted preservado).
   const ptt = await call("/ptt/start", { method: "POST", token: ivan.token });
   assert.equal(ptt.json.granted, false);
   assert.equal(ptt.json.code, "live_disabled");
   assert.equal(ptt.json.communicationMode, "message");
 
-  // Chamada privada recusada com código próprio.
+  // Chamada privada legada funciona no modo message (chamadas ligadas).
   const callPrivate = await call("/calls/private", { method: "POST",
     token: op.token, body: { targetId: ivan.user.id } });
-  assert.equal(callPrivate.status, 403);
-  assert.equal(callPrivate.json.error.code, "live_disabled");
+  assert.equal(callPrivate.status, 201);
+  assert.equal(callPrivate.json.call.type, "individual");
+  assert.equal(callPrivate.json.call.target.id, ivan.user.id);
+  await call(`/calls/${callPrivate.json.call.id}/end`,
+    { method: "POST", token: op.token });
 
-  // Upgrade do canal de áudio recusado com erro claro (403 + JSON).
-  const upgrade = await new Promise((resolve) => {
+  // Upgrade do canal de áudio permitido para chamada (101).
+  const upgradeOk = await new Promise((resolve) => {
     const req = http.request({
       host: "localhost", port, path: "/api/v1/audio",
       headers: { Connection: "Upgrade", Upgrade: "websocket",
         "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
         "Sec-WebSocket-Version": "13" },
-    }, (res) => {
-      let data = "";
-      res.on("data", (c) => (data += c));
-      res.on("end", () => resolve({ status: res.statusCode, data }));
     });
-    req.on("error", () => resolve({ status: 0, data: "" }));
+    req.on("upgrade", (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+    req.on("response", (res) => resolve(res.statusCode));
+    req.on("error", () => resolve(0));
     req.end();
   });
-  assert.equal(upgrade.status, 403);
-  assert.match(upgrade.data, /live_disabled/);
+  assert.equal(upgradeOk, 101);
 
-  // Virar a chave no servidor reativa o ao vivo p/ o mesmo cliente.
+  // SENTINELA_CALLS=0 desliga as chamadas e o canal no modo message.
+  process.env.SENTINELA_CALLS = "0";
+  try {
+    const config = await call("/config");
+    assert.equal(config.json.features.groupCall, false);
+    assert.equal(config.json.features.privateCall, false);
+    assert.equal(config.json.features.liveAudio, false);
+    assert.equal(config.json.audio.enabled, false);
+    assert.deepEqual(config.json.clientGuidance.calls,
+      { group: false, individual: false, autoJoinListen: false, toggleTalk: false });
+    const group = await call("/calls/group", { method: "POST", token: ivan.token });
+    assert.equal(group.status, 403);
+    assert.equal(group.json.error.code, "calls_disabled");
+    const upgrade = await new Promise((resolve) => {
+      const req = http.request({
+        host: "localhost", port, path: "/api/v1/audio",
+        headers: { Connection: "Upgrade", Upgrade: "websocket",
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version": "13" },
+      }, (res) => {
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => resolve({ status: res.statusCode, data }));
+      });
+      req.on("error", () => resolve({ status: 0, data: "" }));
+      req.end();
+    });
+    assert.equal(upgrade.status, 403);
+    assert.match(upgrade.data, /live_disabled/);
+  } finally {
+    delete process.env.SENTINELA_CALLS;
+  }
+
+  // Virar a chave no servidor reativa o geral ao vivo p/ o mesmo cliente.
   process.env.SENTINELA_MODE = "hybrid";
   try {
     const config = await call("/config");
     assert.equal(config.json.communicationMode, "hybrid");
     assert.equal(config.json.features.liveAudio, true);
     assert.equal(config.json.features.privateCalls, true);
+    assert.equal(config.json.features.groupCall, true);
+    assert.equal(config.json.audio.forGeneralLive, true);
     assert.equal(config.json.clientGuidance.primaryAction, "push-to-talk");
     const ptt2 = await call("/ptt/start", { method: "POST", token: ivan.token });
     assert.equal(ptt2.json.granted, true);

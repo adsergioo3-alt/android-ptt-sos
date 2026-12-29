@@ -1,12 +1,13 @@
-# API do Sentinela XP (v1) — servidor v1.0.0
+# API do Sentinela XP (v1) — servidor v1.1.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
 Qualquer plataforma (web, Android, iOS, desktop, outro servidor) cria um
 cliente de rádio usando só estas APIs. O servidor cuida de: entrada na
 sala, presença/status, **mensagens de voz gravadas** (geral e privado
-central↔colaborador, online ou offline, com receipts por destinatário)
-e, quando ligado, do **relay da voz ao vivo** num WebSocket
+central↔colaborador, online ou offline, com receipts por destinatário),
+**chamadas em grupo e individual** (em qualquer modo, inclusive sem
+central) e do **relay da voz ao vivo** num WebSocket
 (`GET /api/v1/audio`) com PCM cru — sem WebRTC e sem TURN. Cada
 transmissão ao vivo e cada mensagem geram **registro consultável**
 (quem, quando, para quem, duração); gravar o áudio das transmissões
@@ -19,9 +20,16 @@ variável de ambiente **`SENTINELA_MODE`**:
 
 | modo | o que funciona |
 |------|----------------|
-| `message` (**padrão**) | Mensagens de voz gravadas como modo principal (geral + privado). Voz ao vivo **desativada por configuração**: upgrade `/audio` recusado (`403 live_disabled`), `POST /ptt/start` nunca concede (`granted:false, code:"live_disabled"`), chamada privada recusada (`403 live_disabled`). |
+| `message` (**padrão**) | Mensagens de voz gravadas como modo principal (geral + privado). Voz **geral** ao vivo desativada: `POST /ptt/start` fora de chamada nunca concede (`granted:false, code:"live_disabled"`). **Chamadas em grupo/individual funcionam** (capacidade aditiva, ver abaixo): o upgrade `/audio` é permitido para chamada e o relay só entrega dentro da sessão. |
 | `live` | Só voz ao vivo (comportamento v1.6/v1.7). Mensagens continuam disponíveis pela API. |
 | `hybrid` | Os dois: PTT ao vivo + mensagens gravadas. |
+
+**Chamadas são capacidade aditiva sobre o modo**: `features.groupCall`
+e `features.privateCall` são `true` por padrão **mesmo em
+`communicationMode=message`** (inclusive sem PIN/senha, sem central —
+colaborador inicia). Só `SENTINELA_CALLS=0` desliga. `communicationMode`
+continua vindo de `SENTINELA_MODE` e `features.liveAudio` reflete o
+canal de áudio disponível (geral ao vivo **ou** chamada).
 
 Valor inválido cai em `message` (nunca liga o ao vivo por engano).
 **Reativar o ao vivo não exige novo cliente/APK**: troque
@@ -34,31 +42,36 @@ O cliente descobre tudo em **`GET /config`** — e o **`POST /join`
 devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
 
 ```json
-{ "version": "1.0.0",
+{ "version": "1.1.0",
   "protocolVersion": 2,
   "minSupportedProtocolVersion": 1,
   "communicationMode": "message",
   "features": { "voiceMessages": true, "generalMessages": true,
     "privateMessages": true, "messageReceipts": true,
     "messageReplay": true, "offlineQueue": true,
-    "liveAudio": false, "privateCalls": false, "audit": true },
+    "liveAudio": true, "groupCall": true, "privateCall": true,
+    "individualCall": true, "privateCalls": true, "audit": true },
   "capabilities": { "voiceMessageMaxBytes": 2097152,
     "voiceMessageTtlMs": 86400000, "voiceMessageRetentionMs": 604800000,
     "voiceMessageMaxDurationSec": 60,
     "voiceMessageMimeTypes": ["audio/webm", "..."],
-    "privateCallTimeoutMs": 300000 },
+    "privateCallTimeoutMs": 300000, "callTimeoutMs": 300000 },
   "clientGuidance": { "primaryAction": "record-message",
     "recordToggle": true, "autoplayMessages": true,
     "beepBeforeMessage": true, "maxDurationSec": 60,
     "destinations": { "collaborator": ["general", "operator"],
-                      "operator": ["general", "collaborator"] } },
+                      "operator": ["general", "collaborator"] },
+    "calls": { "group": true, "individual": true,
+               "autoJoinListen": true, "toggleTalk": true } },
   "negotiation": { "clientProtocolVersion": 2, "compatible": true,
     "updateRecommended": false, "updateRequired": false, "message": "..." },
-  "audio": { "enabled": false, "transport": "websocket",
+  "audio": { "enabled": true, "forGeneralLive": false, "forCalls": true,
+    "transport": "websocket",
     "path": "/api/v1/audio", "format": "pcm_s16le", "sampleRate": 16000,
     "channels": 1, "frameMs": 20, "frameBytes": 640 },
   "recordingEnabled": false, "pinRequired": true,
   "operatorAvailable": true, "privateCallTimeoutMs": 300000,
+  "callsEnabled": true,
   "voiceMessage": { "maxBytes": 2097152, "ttlMs": 86400000,
     "retentionMs": 604800000, "maxDurationSec": 60,
     "mimeTypes": ["audio/webm", "..."], "scopes": ["general", "private"],
@@ -68,8 +81,10 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
 Regra para o cliente: **não fixe comportamento no aplicativo** — monte
 a tela a partir de `communicationMode`/`features`/`clientGuidance`
 (botão principal grava ou transmite, destinos oferecidos, duração
-máxima, autoplay com bipe). Mudanças futuras de backend (limites,
-features novas, voltar ao ao vivo) chegam por esse snapshot.
+máxima, autoplay com bipe, botões de chamada se
+`clientGuidance.calls`/`features.groupCall` estiverem ligados — se
+vierem `false`, esconda os botões). Mudanças futuras de backend
+(limites, features novas, voltar ao ao vivo) chegam por esse snapshot.
 
 ### Negociação de versão de protocolo
 
@@ -104,15 +119,16 @@ Para mudar o backend sem refazer os clientes:
 - **Colaborador** (`role: "collaborator"`, padrão): entra com nome
   (+ PIN da sala se o servidor tiver `ROOM_PIN`). No modo mensagem,
   grava para o **geral** ou **privado para a central** e ouve o que
-  chega automaticamente. Nos modos ao vivo, ouve o canal geral e
-  chamadas privadas da central sem interagir; microfone mudo por
-  padrão, botão PTT só para falar/responder.
+  chega automaticamente. Pode iniciar chamada em grupo ou individual
+  (qualquer par) e ouve chamadas sem interagir; microfone mudo por
+  padrão, botão Falar/Parar por toque alternado só dentro da chamada.
+  Nos modos ao vivo, ouve também o canal geral.
 - **Operador da central** (`role: "operator"`): entra com nome + senha
   própria (`password`), definida no servidor pela variável de ambiente
   `OPERATOR_PASSWORD`. Vê presença/status de todos, grava para o
   **geral** ou **privado para um colaborador pelo nome** (online ou
-  offline), acompanha receipts/histórico e, nos modos ao vivo, inicia
-  chamada privada.
+  offline), acompanha receipts/histórico, inicia chamada em
+  grupo/individual/privada e tem prioridade de floor nas chamadas.
   - **Se `OPERATOR_PASSWORD` não estiver definida, o papel operator fica
     indisponível** (`403 operator_unavailable`). Não existe senha padrão.
   - O operador não usa o PIN da sala; a senha dele é a credencial.
@@ -136,11 +152,22 @@ Para mudar o backend sem refazer os clientes:
    `audioAvailable` for `true`.
 7. Sai → `POST /leave` (ou para de mandar heartbeat/eventos por 20s).
 
-Nos modos `live`/`hybrid`, some o fluxo ao vivo: abrir o WebSocket
-`/audio`, autenticar, `POST /ptt/start` com `granted:true` para
-enviar PCM, `POST /ptt/stop` ao desligar, e
-`private-call-incoming` com bipe + áudio automático + confirmação
-`POST /calls/{id}/delivered` (ver "Canal de áudio").
+Chamadas (qualquer modo): `POST /calls/group` ou
+`POST /calls/individual` para iniciar; ao receber `call-started`,
+**entrar ouvindo automaticamente** — bipe, abrir o WebSocket `/audio`,
+autenticar (isso marca `audioReady` e emite `call-updated` aos
+participantes) e mostrar quem está na chamada/quem fala/quem está sem
+áudio pronto. Falar: `POST /calls/{id}/ptt/start` (toque alternado;
+só capture/envie PCM com `granted:true`), parar:
+`POST /calls/{id}/ptt/stop`. Sair: `POST /calls/{id}/leave`;
+encerrar: `POST /calls/{id}/end`. Ao encerrar, voltar ao modo
+mensagem (fechar o canal de áudio no modo `message`). Quem entrar na
+sala com grupo ativo já é participante: o resumo vem no campo `call`
+do `/join` (e do evento `connected`) — entre ouvindo do mesmo jeito.
+
+Nos modos `live`/`hybrid`, some o fluxo geral ao vivo: abrir o
+WebSocket `/audio`, autenticar, `POST /ptt/start` com `granted:true`
+para enviar PCM no geral, `POST /ptt/stop` ao desligar.
 
 ## Fluxo da central (operador)
 
@@ -154,9 +181,11 @@ enviar PCM, `POST /ptt/stop` ao desligar, e
 5. Acompanha receipts em `GET /messages` (todas, com filtros) e nos
    eventos `voice-message-status`; exporta o histórico em
    `GET /messages?format=csv`. Pode cancelar enquanto ninguém ouviu.
-6. Nos modos ao vivo: chama colaborador (`POST /calls/private`),
-   fala com PTT, encerra (`POST /calls/{id}/end`), consulta a
-   auditoria de transmissões (`GET /audit`).
+6. Chamadas: grupo (`POST /calls/group`), individual
+   (`POST /calls/individual`) ou privada legada
+   (`POST /calls/private`), fala com Falar/Parar, encerra
+   (`POST /calls/{id}/end`), consulta a auditoria (`GET /audit`,
+   inclui `callLog`).
 
 ## Mensagem de voz gravada — regras
 
@@ -226,59 +255,126 @@ enviar PCM, `POST /ptt/stop` ao desligar, e
   cliente web mostra um único botão de ouvir — no Android (foreground
   service) a reprodução é automática de verdade.
 
-## Chamada privada — regras (modos live/hybrid)
+## Chamadas em grupo e individual — regras (v1.1.0)
 
-- Só operador inicia, para um colaborador online. Colaborador chamando
-  recebe `403 operator_only`. No modo `message`: `403 live_disabled`.
-- **Prioridade da central:** iniciar o privado libera o floor geral do
-  colaborador (e do operador). Dentro do privado, o operador toma o
-  floor do colaborador ao apertar o PTT; o colaborador só fala com o
-  floor privado livre.
-- **Isolamento:** eventos da chamada vão só para o par e o **áudio é
-  isolado no servidor**: em privado, os frames PCM só são repassados
-  ao par, e quem está em privado não recebe o canal geral. Os demais
-  veem apenas o status público `"private"`, sem conteúdo.
+Capacidade aditiva em **qualquer modo** (inclusive `message` sem
+central/PIN): qualquer autenticado inicia. `SENTINELA_CALLS=0`
+desliga (`403 calls_disabled`, features/guidance `false`). Uma chamada
+por pessoa por vez.
+
+- **Grupo** (`POST /calls/group`): inicia a sessão se não houver —
+  **todos os presentes são participantes** (exceto quem está em
+  individual, que fica isolado) — e quem entrar na sala durante a
+  chamada **entra ouvindo** (participante na hora; resumo no `call`
+  do `/join`). Se já houver grupo, retorna o existente (`200`; criação
+  é `201`) e entra nele quem ainda não é participante.
+- **Individual** (`POST /calls/individual` com `{ "toId": "..." }` ou
+  `{ "to": "Nome" }`): sessão só entre os dois (qualquer par neste
+  teste; central↔colaborador quando houver central). Se um dos dois já
+  estiver em chamada, `409 caller_busy`/`target_busy` com mensagem
+  clara. **Terceiro nunca recebe áudio nem eventos da sessão** — só o
+  status público `private` (ocupado). Nome com mais de uma sessão:
+  `409 ambiguous_target` (use `toId`); offline: `404 peer_offline`.
+- **Resumo (summary)** em respostas e eventos:
+  `{ "id", "type": "group"|"individual", "startedBy": {"id","name","role"},
+  "startedAt", "participants": [{"id","name","role","audioReady"}],
+  "speaker": id|null }`. `GET /calls/current` devolve
+  `{ "call": summary|null }` da chamada de quem pede. O campo `call`
+  também vem no `/join`, `/heartbeat`, `/presence`, `/ptt` e no evento
+  `connected`.
+- **Entrar ouvindo / prontidão:** ao receber `call-started`, o cliente
+  abre o WS de áudio e autentica; o servidor marca `audioReady` do
+  usuário, emite `call-updated` aos participantes e responde `ready`
+  (com `audioReady: true` e o resumo em `call`). Ao desconectar o WS,
+  `audioReady` volta a `false` (+ `call-updated`). O log do servidor
+  registra quem está sem canal pronto na chamada, e o `tx-status`
+  indica destinatários prontos/ausentes (ver "Canal de áudio").
+- **Floor da sessão** (`POST /calls/{id}/ptt/start|stop`): um por vez;
+  **operador preempta** (toma de quem está falando); os outros só com o
+  floor livre. Resposta `{ "granted", "speaker", "callId",
+  "scope": "group"|"individual" }`. O botão geral `POST /ptt/start|stop`
+  dentro de chamada delega para o floor da sessão (mesma resposta).
+  Iniciar chamada libera o floor geral de quem entra nela.
+- **Encerrar/sair:** `POST /calls/{id}/end` — quem iniciou, o operador
+  (participante ou não) ou qualquer participante da individual
+  encerra; no grupo, iniciador/operador encerra para todos e
+  participante comum usa `POST /calls/{id}/leave` para sair sem
+  encerrar (grupo continua; quem saiu recebe `call-ended` com
+  `reason: "left"` e `groupContinues: true`; grupo vazio encerra).
+  Na individual, `leave` encerra. Participante comum tentando `end`
+  no grupo: `403 end_not_allowed`.
+- **Eventos SSE:** `call-started`, `call-updated`, `call-floor`
+  (`{callId, speaker, call}`) e `call-ended` (`{call, reason}`) —
+  grupo: todos os participantes; individual: só o par.
+- **Áudio:** upgrade WS `/audio` permitido com chamadas ligadas mesmo
+  em `mode=message`, mas o relay **só entrega dentro de sessão ativa**
+  (ou floor geral nos modos live/hybrid); fora de chamada no modo
+  message, frames são rejeitados e registrados. Destinatários são
+  decididos pelo servidor: grupo = outros participantes; individual =
+  só o par. Quem está em chamada não recebe o canal geral.
 - **Timeout de inatividade:** `PRIVATE_CALL_TIMEOUT_MS` (padrão
-  5 minutos) sem atividade encerra com `reason: "timeout"`.
-- Encerrar: operador ou colaborador via `POST /calls/{id}/end`;
-  se um sair da sala, `reason: "peer-left"`.
-- **Registro:** metadados em `data/state.json` (`callLog`, últimas
-  200) e cada transmissão na auditoria. **Áudio só com
-  `RECORD_AUDIO=1`**.
-- Offline retorna `404 peer_offline`: use a mensagem gravada.
+  5 minutos) sem atividade (floor/fala/entrada/saída) encerra com
+  `reason: "timeout"` e limpa o floor. Sair da sala: individual
+  encerra (`peer-left`); grupo continua sem a pessoa.
+- **Auditoria:** início/fim de sessão no `callLog` (quem iniciou,
+  tipo, participantes, duração — exposto em `GET /audit` e
+  `GET /calls/history`, só operador) e cada transmissão na auditoria
+  com `scope: "group"|"individual"` e `callId`. Sem segredos; áudio só
+  com `RECORD_AUDIO=1`.
+- **Chamada privada antiga** (`POST /calls/private`, só operador para
+  colaborador): continua funcionando como alias interno — sessão
+  individual legada, com eventos `private-*`, campos
+  `operator`/`target`/`deliveredAt` no resumo, `scope: "private"` no
+  floor/auditoria e confirmação `POST /calls/{id}/delivered`. Com as
+  chamadas ligadas funciona também no modo `message`. Cliente antigo
+  sem capacidade de chamada só ignora os eventos novos.
 
 ## Canal de áudio (voz ao vivo pelo servidor)
 
-Só nos modos `live`/`hybrid` (`features.liveAudio: true`,
-`audio.enabled: true`). No modo `message` o upgrade é recusado com
-`403` + JSON `live_disabled` — **nem tente abrir o canal**; leia o
-`/config` antes.
+Disponível quando `features.liveAudio`/`audio.enabled` forem `true`:
+voz geral nos modos `live`/`hybrid` (`audio.forGeneralLive`) e/ou
+chamadas em qualquer modo (`audio.forCalls`). No modo `message` com
+chamadas ligadas, abra o canal **para a chamada** (ao receber
+`call-started` ou ao iniciar uma): frame fora de sessão ativa é
+rejeitado e registrado. Sem canal nenhum (message +
+`SENTINELA_CALLS=0`), o upgrade é recusado com `403` + JSON
+`live_disabled` — leia o `/config` antes.
 
 - **Transporte:** WebSocket (RFC 6455) no mesmo serviço, upgrade em
   `GET /api/v1/audio` (`wss://` atrás de HTTPS). Implementado em
   `src/ws.js`, sem dependências.
 - **Autenticação:** primeira mensagem de texto JSON, em até 5 s:
   `{ "type": "auth", "token": "<token do /join>" }`. Resposta
-  `{ "type": "ready", "user": {...}, "audio": {...},
+  `{ "type": "ready", "user": {...}, "audioReady": true,
+  "call": summary|null, "audio": {...},
   "recordingEnabled": false }` ou erro `unauthorized` e fecha.
+  Autenticar marca `audioReady` no servidor (e emite `call-updated`
+  se estiver em chamada); fechar a última conexão desmarca.
   **Token nunca em URL nem em log** (upgrade com `?token=` é recusado).
 - **Formato:** PCM 16-bit little-endian, **16000 Hz, mono**, frames de
   **20 ms** (640 bytes). Aceita frames binários de 320–1280 bytes
   (múltiplo de 2); taxa limitada (balde de fichas: rajada 64 KB,
   reposição 48 KB/s; PCM normal usa 32 KB/s) — excesso é descartado.
 - **Floor:** frame só é repassado se o transmissor tiver o floor no
-  escopo atual, decidido pelo servidor. Sem floor = descartado (e
-  contado em log/auditoria). Peça o floor antes (`POST /ptt/start`) e
-  só capture/envie com `granted: true`.
-- **Recepção:** `tx-start` (`from`, `fromId`, `scope`), frames
-  binários PCM e `tx-end` ao parar. No geral ouvem todos os outros
-  fora de privado; no privado, **só o par**. Nunca volta ao
+  escopo atual, decidido pelo servidor: floor da sessão em chamada
+  (grupo/individual/privada) ou floor geral nos modos live/hybrid.
+  Sem floor — inclusive fora de chamada no modo `message` — o frame é
+  rejeitado, contado e registrado em log. Peça o floor antes
+  (`POST /calls/{id}/ptt/start` ou `POST /ptt/start`) e só
+  capture/envie com `granted: true`.
+- **Recepção:** `tx-start` (`from`, `fromId`, `scope`, `callId`),
+  frames binários PCM e `tx-end` ao parar. `scope`:
+  `general` | `group` | `individual` | `private` (legado). No geral
+  ouvem todos os outros fora de chamada; no grupo, os outros
+  participantes; na individual/privada, **só o par**. Nunca volta ao
   transmissor. Quem entra no meio recebe `tx-start` antes dos frames.
-- **Feedback ao transmissor:** quando o número de ouvintes **com
-  canal de áudio aberto** muda, o servidor manda
-  `{ "type": "tx-status", "listeners": N, "listenerNames": [...] }`
-  para quem está transmitindo. `listeners: 0` = ninguém ouvindo
-  agora (mostre isso na tela; não é erro do cliente).
+- **Feedback ao transmissor:** quando o conjunto de destinatários
+  prontos/ausentes muda (inclusive no primeiro frame), o servidor
+  manda `{ "type": "tx-status", "scope", "callId", "listeners": N,
+  "listenerNames": [...], "recipients": [{"id","name","audioReady"}],
+  "readyRecipients": [...], "absentRecipients": [...] }` para quem
+  está transmitindo. `listeners: 0` com `absentRecipients` = ninguém
+  com canal pronto agora (mostre isso na tela; não é erro do cliente).
 - **Reprodução:** automática, sem interação, com jitter buffer de
   ~60–100 ms (o cliente web usa 90 ms).
 - **Reconexão:** backoff + reautenticação com o mesmo token; auth
@@ -329,13 +425,18 @@ todos estarem com o canal aberto no mesmo instante.
 
 - Cada transmissão ao vivo gera um registro em `data/audit.jsonl`
   (rotação: 5 MB × 3 arquivos): `id`, `startedAt`/`endedAt`,
-  `durationMs`, `speaker`, `scope`, `peer`, `frames`,
+  `durationMs`, `speaker`, `scope`
+  (`general`|`group`|`individual`|`private`), `peer`, `participants`
+  (sessão), `callId`, `frames`,
   `relayedFrames`, `framesWithoutListeners`, `bytes`,
   `rejectedFrames`, `droppedFrames`, `listeners` + `listenerNames`,
   `result` (`delivered` | `no-listeners` | `interrupted`),
   `endReason`, `recording`. Sem segredos.
 - Mensagens gravadas têm o próprio histórico consultável:
   `GET /messages` (central vê todas; filtros e CSV — ver endpoints).
+- Sessões de chamada geram registro no `callLog` (quem iniciou, tipo,
+  participantes, início/fim/duração/motivo), exposto em `GET /audit`
+  (campo `callLog`) e `GET /calls/history`.
 - Consulta/exportação só para o operador: `GET /audit` (filtros
   `from`/`to`/`person`/`limit`, `format=json|csv`) e
   `GET /audit/{id}/audio`.
@@ -365,13 +466,15 @@ Snapshot completo do modo/features/limites/orientações/negociação
 `OPERATOR_PASSWORD`; não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
-`{ "ok": true, "version": "1.0.0", "protocolVersion": 2,
-"communicationMode": "message" }`
+`{ "ok": true, "version": "1.1.0", "protocolVersion": 2,
+"communicationMode": "message", "callsEnabled": true }`
 
 ### GET /room — sala, quem está online e quem fala (sem token)
 `{ "room": {...}, "online": [{ "id", "name", "role", "status" }],
 "speaker": null, "communicationMode": "message" }`
-`status`: `online`, `speaking` ou `private`.
+`status`: `online`, `speaking`, `private` (em chamada individual —
+ocupado, sem revelar com quem) ou `group` (em chamada em grupo).
+Cada usuário traz `audioReady` (canal de áudio autenticado).
 
 ### POST /join — entrar na sala (sem token)
 Colaborador: `{ "name": "Adriano", "pin": "1234", "protocolVersion": 2 }`
@@ -384,25 +487,30 @@ PIN/senha errados: `401`; 5 tentativas erradas bloqueiam o IP por
 { "user": { "id": "...", "name": "Adriano", "role": "collaborator", "status": "online" },
   "token": "...", "room": { "id": "geral", "name": "Sala Geral" },
   "peers": [ "..." ], "speaker": null, "privateCall": null,
-  "pendingMessages": [ "..." ], "cursor": 12,
+  "call": null, "pendingMessages": [ "..." ], "cursor": 12,
   "config": { "...snapshot igual ao GET /config..." } }
 ```
 `pendingMessages` = fila do usuário (geral não ouvida + privadas para
 ele; vale também para a central), mais antigas primeiro — toque em
-sequência, automaticamente. `cursor` = ponto de partida dos eventos.
+sequência, automaticamente. `call` = resumo da chamada em grupo em
+andamento (quem entra já é participante e entra ouvindo) ou `null`;
+`privateCall` é o campo legado (só chamada privada antiga).
+`cursor` = ponto de partida dos eventos.
 
 ### POST /leave — sair da sala
 ### POST /heartbeat — "ainda estou aqui" (a cada ~5s, se não usar SSE)
-Inclui `status`, `privateCall` e `communicationMode`.
-### GET /presence — online (role/status), quem fala, seu usuário, sua chamada, modo
-### GET /ptt — quem transmite (`speaker`/`privateSpeaker`), modo e `liveEnabled`
+Inclui `status`, `call` (resumo ou null), `privateCall` (legado) e
+`communicationMode`.
+### GET /presence — online (role/status/audioReady), quem fala, seu usuário, sua chamada (`call`), modo
+### GET /ptt — quem transmite (`speaker` geral, `callSpeaker` na sua chamada, `privateSpeaker` legado), `call`, modo, `liveEnabled` e `callsEnabled`
 
 ### GET /events — eventos em tempo real (SSE)
 `text/event-stream`, `id: <seq>` por evento. Passe
 `?cursor=<cursor do /join>` na primeira conexão; nas reconexões o
 `Last-Event-ID` faz o mesmo papel. O evento `connected` traz
-`speaker`, `privateCall`, `communicationMode`, `config` (snapshot) e
-`pendingMessages` atuais — use para se ressincronizar após queda.
+`speaker`, `call`, `privateCall` (legado), `communicationMode`,
+`config` (snapshot) e `pendingMessages` atuais — use para se
+ressincronizar após queda (inclusive entrar ouvindo se houver grupo).
 
 ### GET /events/poll?cursor=N&timeout=20 — eventos via long-polling
 Espera até 20s por eventos novos. `{ "events": [...], "cursor": 15 }`.
@@ -410,26 +518,49 @@ Cada poll conta como heartbeat.
 
 ### POST /ptt/start — ligar a transmissão (toque para falar)
 Geral livre: `{ "granted": true, "scope": "general", "speaker": "SEU_ID" }`;
-ocupado: `granted: false`. Em chamada privada, responde no privado.
-**Modo `message`: sempre `granted: false` com
-`code: "live_disabled"` e `communicationMode`** — grave uma mensagem.
-Só ligue o microfone se `granted` for `true`.
+ocupado: `granted: false`. **Dentro de chamada, delega para o floor
+da sessão** (`scope: "group"|"individual"|"private"`, com `callId`) —
+vale no modo `message`. Fora de chamada no modo `message`: sempre
+`granted: false` com `code: "live_disabled"` — grave uma mensagem ou
+inicie uma chamada. Só ligue o microfone se `granted` for `true`.
 
-### POST /ptt/stop — desligar a transmissão (geral ou privado)
+### POST /ptt/stop — desligar a transmissão (geral ou da chamada)
 
-### POST /calls/private — central inicia chamada privada (somente operador, live/hybrid)
-`{ "targetId": "ID_DO_COLABORADOR" }` → `201 { "call": {...} }`.
-Erros: `403 operator_only`, `403 live_disabled` (modo message),
+### POST /calls/group — iniciar/entrar na chamada em grupo
+Autenticado, qualquer papel/modo. Sem grupo ativo: cria com todos os
+presentes (exceto quem está em individual) → `201 { "call": summary }`.
+Com grupo ativo: retorna o existente → `200 { "call": summary }`
+(entrando nele quem ainda não é participante). Quem está em individual:
+`409 caller_busy`. Chamadas desligadas: `403 calls_disabled`.
+
+### POST /calls/individual — chamada individual com uma pessoa
+`{ "toId": "ID" }` ou `{ "to": "Nome" }` → `201 { "call": summary }`.
+Erros: `400 invalid_target`, `404 peer_offline`,
+`409 caller_busy`/`target_busy`/`ambiguous_target`,
+`403 calls_disabled`. Só o par recebe eventos/áudio.
+
+### POST /calls/private — central inicia chamada privada (legado, somente operador)
+`{ "targetId": "ID_DO_COLABORADOR" }` → `201 { "call": summary }`
+(sessão individual legada, com `operator`/`target`). Funciona em
+qualquer modo com chamadas ligadas.
+Erros: `403 operator_only`, `403 calls_disabled`,
 `404 peer_offline`, `400 invalid_target`, `409 operator_busy` /
 `target_busy`.
 
-### GET /calls/current — sua chamada privada atual (ou `{ "call": null }`)
-### POST /calls/{id}/delivered — colaborador confirma que a chamada chegou
-### POST /calls/{id}/ptt/start e /ptt/stop — PTT dentro do privado
-No modo `message`, `ptt/start` responde `granted: false` +
-`code: "live_disabled"` (encerrar/confirmar continuam funcionando).
-### POST /calls/{id}/end — encerrar a chamada privada
+### GET /calls/current — sua chamada atual, grupo ou individual (ou `{ "call": null }`)
+### POST /calls/{id}/ptt/start e /ptt/stop — falar/parar dentro da chamada
+`{ "granted", "speaker", "callId", "scope": "group"|"individual" }`
+(legada: `scope: "private"`). Um por vez; operador preempta.
+Não-participante: `403 not_participant`.
+### POST /calls/{id}/leave — sair sem encerrar (grupo continua; individual encerra)
+`{ "ok": true, "ended": false, "call": summary }`.
+### POST /calls/{id}/end — encerrar a chamada
+Iniciador, operador ou qualquer participante da individual.
+Participante comum do grupo: `403 end_not_allowed` (use `/leave`).
+### POST /calls/{id}/delivered — quem recebeu confirma que a chamada chegou
 ### GET /calls/history — registro de chamadas (somente operador)
+`{ "calls": [callLog] }` com tipo, quem iniciou, participantes,
+início/fim/duração/motivo.
 
 ### POST /messages — enviar mensagem de voz gravada
 Corpo: **áudio binário puro** (sem multipart), `Content-Type` do
@@ -496,9 +627,15 @@ permissão: `403 cancel_not_allowed`. Apaga o áudio e emite
 `?from=<ISO>&to=<ISO>&person=<nome parcial ou id>&limit=N&format=json|csv`.
 ```json
 { "total": 42, "recordingEnabled": false,
+  "callLog": [{ "id": "...", "type": "group",
+    "startedBy": { "id": "...", "name": "Eli", "role": "collaborator" },
+    "participants": [{ "id": "...", "name": "Eli", "role": "collaborator" }],
+    "startedAt": "...", "endedAt": "...", "durationMs": 60000,
+    "endReason": "ended-by-starter" }],
   "transmissions": [{ "id": "...", "startedAt": "...", "endedAt": "...",
     "durationMs": 3200, "speaker": { "id": "...", "name": "Central", "role": "operator" },
-    "scope": "private", "peer": { "id": "...", "name": "Eli" },
+    "scope": "individual", "peer": { "id": "...", "name": "Eli" },
+    "participants": ["..."], "callId": "...",
     "frames": 160, "relayedFrames": 160, "framesWithoutListeners": 0,
     "bytes": 102400, "rejectedFrames": 0, "droppedFrames": 0,
     "listeners": 1, "listenerNames": ["Eli"],
@@ -513,23 +650,28 @@ Sem gravação: `404 recording_unavailable`.
 
 | type                      | campos                    | quem recebe        |
 |---------------------------|---------------------------|--------------------|
-| `connected`               | `speaker`, `privateCall`, `communicationMode`, `config`, `pendingMessages` | você, ao abrir SSE |
-| `user-joined`             | `user {id,name,role,status}` | todos (menos quem entrou) |
+| `connected`               | `speaker`, `call`, `privateCall`, `communicationMode`, `config`, `pendingMessages` | você, ao abrir SSE |
+| `user-joined`             | `user {id,name,role,status,audioReady}` | todos (menos quem entrou) |
 | `user-left`               | `userId`, `reason`        | todos              |
-| `user-status`             | `user {id,name,role,status}` | todos           |
+| `user-status`             | `user {id,name,role,status,audioReady}` | todos     |
 | `floor`                   | `speaker` (ou null)       | todos (canal geral)|
-| `private-call-incoming`   | `call`                    | só o colaborador   |
-| `private-call-started`    | `call`                    | só o operador      |
-| `private-call-delivered`  | `call`                    | só o operador      |
-| `private-floor`           | `callId`, `speaker`       | só o par           |
-| `private-call-ended`      | `call`, `reason`          | só o par           |
+| `call-started`            | `call` (summary)          | participantes (grupo: todos; individual: só o par) |
+| `call-updated`            | `call` (summary)          | participantes      |
+| `call-floor`              | `callId`, `speaker`, `call` | participantes    |
+| `call-ended`              | `call`, `reason`          | participantes (quem saiu do grupo recebe o próprio, com `groupContinues`) |
+| `private-call-incoming`   | `call`                    | só o colaborador (legado) |
+| `private-call-started`    | `call`                    | só o operador (legado) |
+| `private-call-delivered`  | `call`                    | só o operador (legado) |
+| `private-floor`           | `callId`, `speaker`       | só o par (legado)  |
+| `private-call-ended`      | `call`, `reason`          | só o par (legado)  |
 | `voice-messages-pending`  | `messages`                | só você, ao entrar |
 | `voice-message-pending`   | `message`                 | destinatários online |
 | `voice-message-status`    | `message` (com receipts)  | central + remetente |
 | `voice-message-cancelled` | `message`                 | destinatários + central + remetente |
 
-No canal de áudio (WebSocket): `ready`, `error`, `tx-start`,
-`tx-status` (ouvintes do transmissor), `tx-end` e frames binários.
+No canal de áudio (WebSocket): `ready` (com `audioReady` e `call`),
+`error`, `tx-start`, `tx-status` (destinatários prontos/ausentes do
+transmissor), `tx-end` e frames binários.
 Todo evento SSE/poll tem `seq` crescente e `ts` ISO.
 
 ## Erros
@@ -546,10 +688,12 @@ Códigos: `invalid_name` (400), `invalid_role` (400),
 `operator_only` (403), `not_participant` (403), `target_only` (403),
 `not_recipient` (403), `private_recipient_not_allowed` (403),
 `cancel_not_allowed` (403), `live_disabled` (403),
+`calls_disabled` (403), `end_not_allowed` (403),
 `peer_offline` (404), `call_not_found` (404), `not_found` (404),
 `message_not_found` (404), `audit_not_found` (404),
 `recording_unavailable` (404), `operator_busy` (409),
-`target_busy` (409), `already_played` (409), `already_cancelled` (409),
+`caller_busy` (409), `target_busy` (409), `ambiguous_target` (409),
+`already_played` (409), `already_cancelled` (409),
 `message_expired` (409 no cancel, 410 no download/confirmação),
 `message_unavailable` (410), `message_too_large` (413),
 `unsupported_audio` (415), `too_many_attempts` (429).
@@ -603,6 +747,26 @@ curl -X POST http://localhost:3000/api/v1/messages/ID_DA_MENSAGEM/cancel \
 
 # escutar eventos
 curl -N "http://localhost:3000/api/v1/events?token=TOKEN"
+
+# chamada em grupo (qualquer autenticado, qualquer modo)
+curl -X POST http://localhost:3000/api/v1/calls/group \
+  -H 'Authorization: Bearer TOKEN'
+
+# chamada individual pelo nome (ou {"toId":"ID"})
+curl -X POST http://localhost:3000/api/v1/calls/individual \
+  -H 'Authorization: Bearer TOKEN' -H 'Content-Type: application/json' \
+  -d '{"to":"Maria Silva"}'
+
+# falar/parar dentro da chamada, sair, encerrar, chamada atual
+curl -X POST http://localhost:3000/api/v1/calls/ID_DA_CHAMADA/ptt/start \
+  -H 'Authorization: Bearer TOKEN'
+curl -X POST http://localhost:3000/api/v1/calls/ID_DA_CHAMADA/ptt/stop \
+  -H 'Authorization: Bearer TOKEN'
+curl -X POST http://localhost:3000/api/v1/calls/ID_DA_CHAMADA/leave \
+  -H 'Authorization: Bearer TOKEN'
+curl -X POST http://localhost:3000/api/v1/calls/ID_DA_CHAMADA/end \
+  -H 'Authorization: Bearer TOKEN'
+curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
 ```
 
 ## Variáveis de ambiente do servidor
@@ -611,9 +775,10 @@ curl -N "http://localhost:3000/api/v1/events?token=TOKEN"
 |----------|-----|
 | `PORT` | porta HTTP (padrão 3000) |
 | `SENTINELA_MODE` | `message` (padrão) \| `live` \| `hybrid` — modo de comunicação |
+| `SENTINELA_CALLS` | chamadas em grupo/individual: ligadas por padrão em qualquer modo; `0` desliga |
 | `ROOM_PIN` | PIN de entrada dos colaboradores (opcional, recomendado na internet) |
 | `OPERATOR_PASSWORD` | senha da central; **sem ela, papel operator indisponível** |
-| `PRIVATE_CALL_TIMEOUT_MS` | inatividade até encerrar o privado (padrão 300000 = 5 min) |
+| `PRIVATE_CALL_TIMEOUT_MS` | inatividade até encerrar a chamada (grupo/individual/privada; padrão 300000 = 5 min) |
 | `VOICE_MESSAGE_MAX_BYTES` | tamanho máximo da mensagem (padrão 2097152 = 2 MB) |
 | `VOICE_MESSAGE_TTL_MS` | validade p/ ouvir/replay antes de expirar (padrão 86400000 = 24 h) |
 | `VOICE_MESSAGE_RETENTION_MS` | retenção dos metadados/histórico (padrão 7 dias; manter ≥ TTL) |
@@ -643,11 +808,21 @@ curl -N "http://localhost:3000/api/v1/events?token=TOKEN"
   sequência com audio focus, confirmar `played` ao fim de cada uma.
   Se o aparelho estava offline, a fila chega no próximo join — nada
   se perde dentro da validade.
-- **Modos live/hybrid:** WebSocket em `GET /api/v1/audio`, auth na
-  primeira mensagem, PCM 16 kHz mono só com floor concedido, jitter
-  buffer ~60–100 ms, bipe + áudio automático em
-  `private-call-incoming`. Mostre `tx-status` (ouvintes) para o
-  transmissor saber se alguém está ouvindo.
+- **Chamadas (qualquer modo):** botões de grupo e individual por
+  pessoa se `features.groupCall`/`clientGuidance.calls` ligados; ao
+  receber `call-started` (ou `call` no join/`connected`), bipe +
+  abrir o WebSocket `/audio` e autenticar para confirmar
+  `audioReady`, ouvindo automaticamente com o microfone mudo. Mostrar
+  participantes, quem fala (`call-floor`) e quem está sem áudio
+  pronto (`participants[].audioReady`). Falar por toque alternado
+  (`POST /calls/{id}/ptt/start|stop`, PCM só com `granted:true`) —
+  ou mãos livres/VOX no Android, respeitando o floor do servidor
+  (detectar voz, pedir floor, fechar após silêncio; nunca enviar sem
+  floor). Sair/encerrar volta ao modo mensagem. Mostre o `tx-status`
+  (prontos/ausentes) para quem transmite.
+- **Modos live/hybrid:** além das chamadas, o floor geral
+  (`POST /ptt/start`) com o mesmo WebSocket/PCM e jitter buffer
+  ~60–100 ms.
 - Sem HTTPS, o Android bloqueia HTTP comum por padrão: libere
   cleartext só para o endereço do servidor, ou use HTTPS para uso
   real/venda. No navegador, microfone/autoplay exigem `localhost`

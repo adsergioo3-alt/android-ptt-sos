@@ -9,8 +9,11 @@
 // - PCM 16-bit little-endian, 16000 Hz, mono, frames de 20 ms
 //   (320 amostras = 640 bytes); aceita 320–1280 bytes, múltiplo de 2.
 // - Sem floor = frame descartado. Taxa limitada por balde de fichas.
-// - Geral: todos os outros na sala (quem está em privado NÃO recebe
-//   o geral). Privado: só o par. Nunca devolve ao transmissor.
+// - Geral (live/hybrid): todos os outros na sala (quem está em
+//   chamada NÃO recebe o geral). Grupo: outros participantes da
+//   sessão. Individual/privado legado: só o par. Nunca devolve ao
+//   transmissor. No modo message o canal abre para chamada, mas
+//   frame fora de sessão ativa é rejeitado e registrado.
 // - Cada transmissão vira um registro de auditoria (src/audit.js);
 //   gravação WAV só com RECORD_AUDIO=1.
 // - Diagnóstico (v1.0.0): log no servidor por transmissão (início/fim,
@@ -43,9 +46,13 @@ function authTimeoutMs() {
 // - userForToken(token) -> { id, name, role } | null
 // - publicUser(id) -> { id, name, role, status } | null
 // - floorOf(userId) -> { scope:"general" } |
-//                      { scope:"private", callId, peerId } | null
+//                      { scope:"group"|"individual"|"private",
+//                        callId, peerId, participants } | null
+// - floorRejectionReason(userId) -> motivo p/ log quando sem floor
 // - recipientsOf(userId, floor) -> [userId] quem deve ouvir agora
 // - touchPresence(userId) — conexão de áudio conta como presença
+// - onAudioReady(userId, ready) — handshake/prontidão do canal
+// - callSummaryFor(userId) -> resumo da chamada atual (p/ o ready)
 class AudioRelay {
   constructor(deps) {
     this.deps = deps;
@@ -131,9 +138,14 @@ class AudioRelay {
       this.connections.get(user.id).add(state.conn);
       state.conn._audioState = state;
       this.deps.touchPresence(user.id);
+      // Prontidão: marca audioReady no servidor (emite call-updated
+      // aos participantes se estiver em chamada) e confirma no ready.
+      if (this.deps.onAudioReady) this.deps.onAudioReady(user.id, true);
       state.conn.sendJson({
         type: "ready",
         user: this.deps.publicUser(user.id) || user,
+        audioReady: true,
+        call: this.deps.callSummaryFor ? this.deps.callSummaryFor(user.id) : null,
         audio: { format: "pcm_s16le", sampleRate: 16000, channels: 1, frameMs: 20, frameBytes: 640 },
         recordingEnabled: audit.recordingEnabled(),
       });
@@ -174,7 +186,8 @@ class AudioRelay {
     // Floor: decidido pelo servidor, no escopo atual do transmissor.
     const floor = this.deps.floorOf(userId);
     if (!floor) {
-      this._reject(state, "sem floor");
+      this._reject(state, this.deps.floorRejectionReason
+        ? this.deps.floorRejectionReason(userId) : "sem floor");
       return;
     }
     state.bucket -= buffer.length;
@@ -216,7 +229,7 @@ class AudioRelay {
 
   _startTransmission(state, floor) {
     const id = crypto.randomUUID();
-    const peer = floor.scope === "private" ? this.deps.publicUser(floor.peerId) : null;
+    const peer = floor.peerId ? this.deps.publicUser(floor.peerId) : null;
     const tx = {
       id,
       userId: state.user.id,
@@ -224,6 +237,8 @@ class AudioRelay {
       scope: floor.scope,
       callId: floor.callId || null,
       peer: peer ? { id: peer.id, name: peer.name } : null,
+      participants: floor.participants || null, // sessão (grupo/individual)
+      txStatusSignature: null,
       startedAt: new Date(),
       frames: 0,
       bytes: 0,
@@ -244,16 +259,19 @@ class AudioRelay {
       catch (err) { console.log(`[audio] gravação indisponível: ${err.message}`); }
     }
     this.transmissions.set(tx.userId, tx);
+    const scopeLabel = { general: "geral", group: "grupo",
+      individual: "individual", private: "privado" }[tx.scope] || tx.scope;
     console.log(`[audio] transmissão iniciada ${id.slice(0, 8)}: ` +
-      `${tx.speaker.name} (${tx.speaker.role}) no ${tx.scope === "private" ? "privado" : "geral"}` +
-      (tx.peer ? ` com ${tx.peer.name}` : ""));
+      `${tx.speaker.name} (${tx.speaker.role}) no ${scopeLabel}` +
+      (tx.peer ? ` com ${tx.peer.name}` : "") +
+      (tx.participants
+        ? ` (${tx.participants.length} participante(s) na chamada)` : ""));
     return tx;
   }
 
   _relayFrame(tx, floor, buffer) {
     const recipients = new Set(this.deps.recipientsOf(tx.userId, floor));
     recipients.delete(tx.userId); // nunca devolve ao transmissor
-    const listenersBefore = tx.listeners.size;
     let delivered = false;
     // Quem deixou de ser destinatário (entrou em privado, saiu):
     // recebe tx-end e para de ouvir na hora.
@@ -276,6 +294,7 @@ class AudioRelay {
           from: tx.speaker.name,
           fromId: tx.userId,
           scope: tx.scope,
+          callId: tx.callId,
         }));
       }
       for (const conn of conns) {
@@ -315,12 +334,34 @@ class AudioRelay {
           `(${recipients.size} destinatário(s) na sala, 0 ouvindo agora)`);
       }
     }
-    if (tx.listeners.size !== listenersBefore)
+    // tx-status indica destinatários prontos (canal aberto) e
+    // ausentes (na sessão/sala, sem canal pronto) — inclusive o
+    // caso "ninguém pronto", que antes era silencioso. Só reenvia
+    // quando o conjunto muda.
+    const recipientList = [...recipients].map((id) => {
+      const u = this.deps.publicUser(id);
+      return { id, name: u ? u.name : id,
+        audioReady: this.hasConnection(id) };
+    });
+    const signature = recipientList
+      .map((r) => `${r.id}:${r.audioReady ? 1 : 0}`).sort().join(",");
+    if (signature !== tx.txStatusSignature) {
+      tx.txStatusSignature = signature;
+      const readyRecipients = recipientList.filter((r) => r.audioReady);
+      const absentRecipients = recipientList.filter((r) => !r.audioReady);
       this._sendToUser(tx.userId, (conn) => conn.sendJson({
         type: "tx-status", transmissionId: tx.id,
+        scope: tx.scope, callId: tx.callId,
         listeners: tx.listeners.size,
         listenerNames: [...tx.listeners].map((id) => tx.listenerNames.get(id) || id),
+        recipients: recipientList,
+        readyRecipients, absentRecipients,
       }));
+      if (absentRecipients.length)
+        console.log(`[audio] transmissão ${tx.id.slice(0, 8)} de ${tx.speaker.name}: ` +
+          `destinatário(s) sem canal pronto: ` +
+          absentRecipients.map((r) => r.name).join(", "));
+    }
   }
 
   _sendToUser(userId, send) {
@@ -363,8 +404,9 @@ class AudioRelay {
         endedAt: endedAt.toISOString(),
         durationMs: endedAt - tx.startedAt,
         speaker: tx.speaker,
-        scope: tx.scope,
+        scope: tx.scope, // general | group | individual | private (legado)
         peer: tx.peer,
+        participants: tx.participants,
         callId: tx.callId,
         frames: tx.frames,
         relayedFrames: tx.relayedFrames,
@@ -382,7 +424,7 @@ class AudioRelay {
       console.log(`[audio] falha ao gravar auditoria: ${err.message}`);
     }
     console.log(`[audio] transmissão encerrada ${tx.id.slice(0, 8)}: ` +
-      `${tx.speaker.name} ${tx.scope === "private" ? "privado" : "geral"}, ` +
+      `${tx.speaker.name} ${tx.scope}, ` +
       `${Math.round((endedAt - tx.startedAt) / 100) / 10}s, ` +
       `frames recebidos ${tx.frames}, repassados ${tx.relayedFrames}, ` +
       `sem ouvinte ${tx.framesWithoutListeners}, rejeitados ${tx.rejectedFrames}, ` +
@@ -410,9 +452,12 @@ class AudioRelay {
       set.delete(state.conn);
       if (!set.size) this.connections.delete(state.user.id);
     }
-    // Última conexão do transmissor caiu no meio da fala: interrompe.
-    if (!this.hasConnection(state.user.id))
+    // Última conexão caiu: sem canal pronto (call-updated se em
+    // chamada) e transmissão interrompida se estava falando.
+    if (!this.hasConnection(state.user.id)) {
+      if (this.deps.onAudioReady) this.deps.onAudioReady(state.user.id, false);
       this.endTransmission(state.user.id, "disconnected");
+    }
   }
 
   // Usuário saiu da sala (leave/timeout): encerra transmissão e fecha

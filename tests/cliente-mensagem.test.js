@@ -27,7 +27,9 @@ test("painel de mensagens: destino, lista e cancelar gravação", () => {
 
 test("modo vem do servidor: config + snapshot do join + protocolo", () => {
   assert.match(app, /function communicationMode\(\)/);
-  assert.match(app, /config\.features \? !!config\.features\.liveAudio/);
+  assert.match(app, /function liveEnabled\(\) \{\n  return communicationMode\(\) !== "message";/);
+  assert.match(app, /config\.features\.groupCall \|\| config\.features\.privateCall/);
+  assert.match(app, /clientGuidance\?\.calls\?\.group/);
   assert.match(app, /if \(joined\.config\) config = joined\.config;/);
   assert.match(app, /"X-Sentinela-Protocol": "2"/);
   assert.match(app, /protocolVersion: 2/);
@@ -36,7 +38,7 @@ test("modo vem do servidor: config + snapshot do join + protocolo", () => {
 });
 
 test("botão principal grava por toque alternado no modo message", () => {
-  assert.match(app, /if \(messageMode\(\)\) \{\n    logInfo\(`Mensagem: toque para/);
+  assert.match(app, /if \(!currentCall && messageMode\(\)\) \{\n    logInfo\(`Mensagem: toque para/);
   assert.match(app, /"Toque para gravar"/);
   assert.match(app, /`Gravando \$\{sec\}s`/);
   assert.match(app, /toque para parar e enviar/);

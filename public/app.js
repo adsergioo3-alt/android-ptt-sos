@@ -1,4 +1,4 @@
-// Cliente de referência Sentinela XP v1.0.0: modo dirigido pelo
+// Cliente de referência Sentinela XP v1.1.0: modo dirigido pelo
 // servidor (GET /config + snapshot do /join). No modo "message"
 // (padrão) o botão principal grava mensagem de voz por toque
 // alternado (geral ou privado central<->colaborador), as mensagens
@@ -11,11 +11,16 @@
 // e decide quem ouve (geral ou par do privado) — o cliente só envia
 // áudio enquanto transmite e toca o que recebe, automaticamente.
 //
-// Chamada privada central -> colaborador:
-// - o colaborador NÃO interage para ouvir: bipe curto + voz abre
-//   automaticamente, microfone mudo por padrão;
-// - o botão PTT compacto alterna a resposta a cada toque;
-// - o isolamento é do servidor: em privado, o geral não chega.
+// Chamadas em grupo e individual (v1.1.0, qualquer modo, inclusive
+// message sem central) + chamada privada antiga da central:
+// - quem recebe NÃO interage para ouvir: bipe curto + canal de áudio
+//   abre automaticamente e confirma prontidão (audioReady),
+//   microfone mudo por padrão;
+// - o botão Falar/Parar (e o botão principal) alterna a cada toque;
+// - o isolamento é do servidor: individual só o par ouve, grupo só
+//   os participantes, e o geral não chega a quem está em chamada.
+// - Mãos livres/VOX é foco do Android; no web o falar é por toque
+//   manual de propósito (mic só captura transmitindo).
 //
 // Microfone NÃO fica capturado fora da transmissão: ele só é aberto
 // com o floor concedido e parado (track.stop()) ao desligar — assim a
@@ -42,7 +47,9 @@ let micStream = null;     // microfone REAL: só existe transmitindo
 let audioCtx = null;
 const users = new Map();  // userId -> { id, name, role, status }
 let speaker = null;       // quem transmite no canal geral
-let privateCall = null;   // chamada privada atual (resumo do servidor)
+let currentCall = null;   // chamada atual grupo/individual (resumo do servidor)
+let callSpeaker = null;   // quem transmite na chamada
+let privateCall = null;   // alias legado: = currentCall quando individual legada
 let privateSpeaker = null;
 let config = {};
 let messageRecording = false; // gravando mensagem (botão principal no modo message)
@@ -147,9 +154,23 @@ async function apiCall(method, path, options = {}) {
 function communicationMode() {
   return config.communicationMode || (config.version ? "live" : "message");
 }
+// Voz GERAL ao vivo (floor geral): só live/hybrid. No modo message
+// features.liveAudio pode ser true por causa das chamadas — quem
+// manda no geral é o modo, não a feature.
 function liveEnabled() {
+  return communicationMode() !== "message";
+}
+// Chamadas em grupo/individual: feature do servidor (padrão ligadas
+// em qualquer modo; SENTINELA_CALLS=0 desliga e esconde os botões).
+function callsEnabled() {
+  if (config.features)
+    return !!(config.features.groupCall || config.features.privateCall);
+  return !!config.clientGuidance?.calls?.group;
+}
+// Canal de áudio disponível: geral ao vivo OU chamadas.
+function audioChannelEnabled() {
   return config.features ? !!config.features.liveAudio
-    : communicationMode() !== "message";
+    : liveEnabled() || callsEnabled();
 }
 function messageMode() { return communicationMode() === "message"; }
 
@@ -165,12 +186,28 @@ async function get(path) {
   });
 }
 
-const STATUS_LABEL = { online: "🟢 livre", speaking: "🎙️ falando", private: "🔒 em privado" };
+const STATUS_LABEL = { online: "🟢 livre", speaking: "🎙️ falando",
+  private: "🔒 em chamada", group: "📞 em grupo" };
 
 function updateSpeakerBanner() {
   const banner = $("speakerBanner");
   if (!banner || !me) return;
-  if (messageMode() && !privateCall) {
+  if (currentCall) {
+    const label = currentCall.type === "group" ? "chamada em grupo" : "chamada individual";
+    banner.classList.toggle("active", Boolean(callSpeaker));
+    banner.classList.toggle("mine", callSpeaker === me.userId);
+    if (!callSpeaker)
+      banner.textContent = `🎧 Na ${label} — ouvindo; toque em Falar para falar.`;
+    else if (callSpeaker === me.userId)
+      banner.textContent = "🔴 Você está falando na chamada — toque em Parar.";
+    else {
+      const name = currentCall.participants.find((u) => u.id === callSpeaker)?.name ||
+        users.get(callSpeaker)?.name || "Alguém";
+      banner.textContent = `🔊 ${name} está falando na ${label}.`;
+    }
+    return;
+  }
+  if (messageMode()) {
     banner.classList.toggle("active", messageRecording);
     banner.classList.toggle("mine", messageRecording);
     banner.textContent = messageRecording
@@ -178,30 +215,33 @@ function updateSpeakerBanner() {
       : "🎙️ Modo mensagem de voz — toque para gravar; as que chegarem tocam sozinhas.";
     return;
   }
-  const activeId = privateCall ? privateSpeaker : speaker;
+  const activeId = speaker;
   banner.classList.toggle("active", Boolean(activeId));
   banner.classList.toggle("mine", activeId === me.userId);
   if (!activeId) {
-    banner.textContent = privateCall
-      ? "🎧 Privado livre — toque no botão para responder."
-      : "🎧 Canal livre — ninguém transmitindo.";
+    banner.textContent = "🎧 Canal livre — ninguém transmitindo.";
   } else if (activeId === me.userId) {
     banner.textContent = "🔴 Você está transmitindo — toque no botão para parar.";
   } else {
     const name = users.get(activeId)?.name || "Alguém";
-    banner.textContent = `🔊 ${name} está falando${privateCall ? " no privado" : ""}.`;
+    banner.textContent = `🔊 ${name} está falando.`;
   }
 }
 
 function renderUsers() {
   updateSpeakerBanner();
+  if (me) renderCallPanel();
   const ul = $("users");
   ul.innerHTML = "";
   for (const u of users.values()) {
     const li = document.createElement("li");
-    const status = u.id === speaker && u.status !== "private" ? "speaking" : u.status;
+    const inCall = currentCall?.participants.some((x) => x.id === u.id);
+    const status = currentCall && inCall && u.id === callSpeaker ? "speaking"
+      : u.id === speaker && u.status !== "private" && u.status !== "group" ? "speaking"
+      : u.status;
     if (status === "speaking") li.className = "speaking";
     if (status === "private") li.className = "private";
+    if (status === "group") li.className = "group";
     const left = document.createElement("span");
     left.textContent = (u.role === "operator" ? "🎧 " : "") +
       (u.id === me.userId ? u.name + " (você)" : u.name);
@@ -209,16 +249,20 @@ function renderUsers() {
     badge.className = "badge";
     badge.textContent = STATUS_LABEL[status] || status;
     li.append(left, badge);
-    // Central: chamada privada (colaborador livre) e mensagem de voz
-    // gravada para qualquer colaborador (online ou depois, offline).
-    if (me.role === "operator" && u.role === "collaborator" && !privateCall) {
-      if (liveEnabled() && u.status !== "private") {
-        const btn = document.createElement("button");
-        btn.textContent = "🔒 Privado";
-        btn.title = "Falar privado com " + u.name;
-        btn.onclick = () => startPrivateCall(u.id);
-        li.appendChild(btn);
-      }
+    // Chamada individual por pessoa: qualquer par (sem central
+    // também), se o servidor ligar as chamadas e eu estiver livre.
+    if (callsEnabled() && !currentCall && u.id !== me.userId &&
+        u.status !== "private" && u.status !== "group") {
+      const btn = document.createElement("button");
+      btn.className = "callBtn";
+      btn.textContent = "📞 Chamar";
+      btn.title = "Chamada individual com " + u.name;
+      btn.onclick = () => startIndividualCall(u.id);
+      li.appendChild(btn);
+    }
+    // Central: mensagem de voz gravada para qualquer colaborador
+    // (online ou depois, offline).
+    if (me.role === "operator" && u.role === "collaborator" && !currentCall) {
       const voiceBtn = document.createElement("button");
       voiceBtn.className = "voiceBtn";
       voiceBtn.textContent = "🎙️ Msg";
@@ -249,13 +293,22 @@ let audioAuthFailed = false;  // servidor recusou o token (sessão caiu)
 let wsBackoffMs = 1000;
 let wsReconnectTimer = null;
 let rejoinAttempts = 0;
+let audioWanted = false; // canal deve ficar aberto (geral ao vivo ou em chamada)
 
-function connectAudio() {
+function connectAudio(force = false) {
   if (!me) return;
-  if (!liveEnabled()) {
-    logInfo("Modo mensagem: canal de áudio ao vivo não aberto (desativado no servidor).");
+  if (!audioChannelEnabled()) {
+    logInfo("Canal de áudio não aberto: servidor sem voz ao vivo nem chamadas.");
     return;
   }
+  // No modo message o canal só abre para chamada (fora dela, frame é
+  // rejeitado no servidor); no live/hybrid fica aberto p/ o geral.
+  if (!liveEnabled() && !currentCall && !force) {
+    logInfo("Modo mensagem: canal de áudio abre ao entrar numa chamada.");
+    return;
+  }
+  audioWanted = true;
+  if (audioWs && audioWs.readyState <= WebSocket.OPEN) return; // já aberto/conectando
   clearTimeout(wsReconnectTimer);
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/api/v1/audio`);
@@ -282,8 +335,11 @@ function connectAudio() {
       if (msg.code === "unauthorized" || msg.code === "auth_timeout")
         audioAuthFailed = true;
     } else if (msg.type === "tx-status") {
+      const ready = msg.readyRecipients?.map((r) => r.name) || msg.listenerNames || [];
+      const absent = msg.absentRecipients?.map((r) => r.name) || [];
       logInfo(`Áudio: ${msg.listeners} ouvinte(s) com canal aberto` +
-        (msg.listenerNames?.length ? ` (${msg.listenerNames.join(", ")})` : "") + ".");
+        (ready.length ? ` (prontos: ${ready.join(", ")})` : "") +
+        (absent.length ? `; sem áudio pronto: ${absent.join(", ")}` : "") + ".");
       if (!msg.listeners)
         logWarn("Áudio: ninguém com canal aberto para ouvir esta transmissão.");
     } else if (msg.type === "tx-start") {
@@ -310,12 +366,27 @@ function connectAudio() {
       scheduleRejoin();
       return;
     }
-    if (!liveEnabled()) return; // modo trocou no servidor: não reconecta
+    if (!audioWanted || !audioChannelEnabled()) return; // encerrado de propósito
+    if (!liveEnabled() && !currentCall) return; // chamada acabou: volta à mensagem
     logWarn(`Áudio WS caiu (código ${e.code}${wasReady ? "" : ", antes de autenticar"}); ` +
       `reconectando em ${Math.round(wsBackoffMs / 1000)}s…`);
     wsReconnectTimer = setTimeout(connectAudio, wsBackoffMs);
     wsBackoffMs = Math.min(wsBackoffMs * 2, 15000);
   };
+}
+
+// Fecha o canal de propósito (fim da chamada no modo mensagem:
+// volta ao modo mensagem, sem reconectar sozinho).
+function disconnectAudio() {
+  audioWanted = false;
+  clearTimeout(wsReconnectTimer);
+  if (audioWs) {
+    const ws = audioWs;
+    audioWs = null;
+    audioReady = false;
+    try { ws.close(); } catch {}
+    logInfo("Áudio WS fechado (fora de chamada no modo mensagem).");
+  }
 }
 
 function scheduleRejoin() {
@@ -370,7 +441,9 @@ function handleTxStart({ from, fromId, scope }) {
     nextTime: null, frames: 0, underruns: 0, skips: 0,
     sources: new Set(), ended: false,
   };
-  logInfo(`🔊 Ouvindo ${from} [${shortId(fromId)}] (${scope === "private" ? "privado" : "geral"})…`);
+  const scopeLabel = { general: "geral", group: "grupo",
+    individual: "individual", private: "privado" }[scope] || scope || "geral";
+  logInfo(`🔊 Ouvindo ${from} [${shortId(fromId)}] (${scopeLabel})…`);
 }
 
 function handleTxEnd({ fromId }) {
@@ -586,6 +659,7 @@ function updateMessageButton() {
 }
 
 function updatePttUi(on, pending = false) {
+  if (currentCall) { updateCallTalkUi(on, pending); return; }
   if (messageMode() && me) { updateMessageButton(); return; }
   const btn = $("pttBtn");
   btn.classList.toggle("transmitting", on);
@@ -596,7 +670,7 @@ function updatePttUi(on, pending = false) {
     : "Toque para falar");
   $("pttLabel").textContent = pending
     ? "Conectando…"
-    : on ? "Transmitindo" : privateCall ? "Toque para responder" : "Toque para falar";
+    : on ? "Transmitindo" : "Toque para falar";
   $("pttSub").textContent = pending
     ? "pedindo o canal"
     : on ? "toque para parar" : "um toque liga · outro desliga";
@@ -668,55 +742,175 @@ function beep(freqs = [880, 1320]) {
   if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
 }
 
-// ----- chamada privada -----
-function showPrivate(call, incoming) {
-  logInfo(`Chamada privada ${incoming ? "recebida" : "iniciada"}: ` +
-    `${call.operator.name} (central) ↔ ${call.target.name}. Canal geral cortado pelo servidor.`);
-  privateCall = call;
-  privateSpeaker = call.speaker || null;
-  resetPttToggle("chamada privada iniciada"); // mic mudo por padrão
-  document.body.classList.add("in-private");
-  $("privateBox").hidden = false;
-  if (me.role === "operator") {
-    $("privateText").textContent = `🔒 Chamada privada com ${call.target.name}. Toque no botão para falar e toque de novo para parar.`;
-    $("status").textContent = "Canal geral cortado enquanto durar o privado.";
-  } else {
-    $("privateText").textContent = `🔔 ${call.operator.name} (central) chamando — chamada privada. Você já está ouvindo.`;
-    $("status").textContent = "Não precisa tocar em nada para ouvir. Toque no botão só se for responder.";
+// ----- chamadas em grupo e individual -----
+// Entrar ouvindo é automático: ao receber call-started (ou entrar na
+// sala com grupo ativo), bipe + abre o WS de áudio e confirma
+// prontidão; microfone mudo até tocar em Falar.
+let announcedCallId = null; // bipe uma vez por chamada
+
+function syncLegacyPrivateAlias() {
+  privateCall = currentCall && currentCall.operator ? currentCall : null;
+  privateSpeaker = privateCall ? callSpeaker : null;
+}
+
+function renderCallPanel() {
+  const panel = $("callPanel");
+  panel.hidden = !me || !callsEnabled();
+  const groupActiveElsewhere = !currentCall &&
+    [...users.values()].some((u) => u.status === "group");
+  const groupBtn = $("groupCallBtn");
+  groupBtn.textContent = groupActiveElsewhere
+    ? "📞 Entrar na chamada em grupo" : "📞 Chamada em grupo";
+  groupBtn.disabled = !!currentCall;
+  $("callBox").hidden = !currentCall;
+  if (!currentCall) return;
+  const group = currentCall.type === "group";
+  const others = currentCall.participants.filter((u) => u.id !== me.userId);
+  $("callText").textContent = group
+    ? `📞 Chamada em grupo (${currentCall.participants.length} na chamada, iniciada por ${currentCall.startedBy.name})`
+    : `📞 Chamada individual com ${others[0]?.name || "…"} (iniciada por ${currentCall.startedBy.name})`;
+  const ul = $("callParticipants");
+  ul.innerHTML = "";
+  for (const u of currentCall.participants) {
+    const li = document.createElement("li");
+    if (u.id === callSpeaker) li.className = "speaking";
+    const left = document.createElement("span");
+    left.textContent = (u.role === "operator" ? "🎧 " : "") +
+      (u.id === me.userId ? u.name + " (você)" : u.name) +
+      (u.id === currentCall.startedBy.id ? " · iniciou" : "");
+    const badge = document.createElement("span");
+    badge.className = "badge" + (u.audioReady ? "" : " notReady");
+    badge.textContent = u.id === callSpeaker ? "🎙️ falando"
+      : u.audioReady ? "✅ áudio pronto" : "⚠️ sem áudio pronto";
+    li.append(left, badge);
+    ul.appendChild(li);
   }
-  $("pttHint").textContent = "Um toque responde no privado; o toque seguinte para de transmitir.";
-  updatePttUi(false);
-  if (incoming) beep();
+  // Encerrar p/ todos: iniciador ou central; participante comum do
+  // grupo só sai. Individual: qualquer um dos dois encerra.
+  const canEnd = me.role === "operator" || !group ||
+    currentCall.startedBy.id === me.userId;
+  $("callEndBtn").hidden = !canEnd;
+  $("callLeaveBtn").hidden = !group;
+  updateCallTalkUi(pttOn || transmitting);
+}
+
+function updateCallTalkUi(on, pending = false) {
+  const btn = $("pttBtn");
+  btn.classList.toggle("transmitting", on);
+  btn.classList.toggle("pending", pending);
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  btn.setAttribute("aria-label", on
+    ? "Falando na chamada. Toque para parar" : "Toque para falar na chamada");
+  $("pttLabel").textContent = pending ? "Conectando…" : on ? "Parar" : "Falar";
+  $("pttSub").textContent = pending ? "pedindo o canal"
+    : on ? "toque para parar" : "na chamada · um toque liga, outro desliga";
+  document.body.classList.toggle("transmitting", on);
+  const talkBtn = $("callTalkBtn");
+  talkBtn.classList.toggle("transmitting", on);
+  talkBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  talkBtn.textContent = pending ? "⏳ Conectando…" : on ? "⏹️ Parar" : "🎙️ Falar";
+  updateSpeakerBanner();
+}
+
+function showCall(call, { incoming = false } = {}) {
+  const isNew = !currentCall || currentCall.id !== call.id;
+  currentCall = call;
+  callSpeaker = call.speaker || null;
+  syncLegacyPrivateAlias();
+  if (isNew) {
+    if (recorder?.state === "recording") cancelRecording();
+    resetPttToggle("chamada iniciada"); // mic mudo por padrão
+    const names = call.participants.map((u) => u.name).join(", ");
+    logInfo(`Chamada ${call.type === "group" ? "em grupo" : "individual"} ` +
+      `${incoming ? "recebida" : "iniciada"} por ${call.startedBy.name}; ` +
+      `participantes: ${names}. Entrando ouvindo automaticamente.`);
+    document.body.classList.add("in-private");
+    $("status").textContent =
+      "Você já está ouvindo a chamada. Toque em Falar só quando for falar.";
+    if (announcedCallId !== call.id) {
+      announcedCallId = call.id;
+      if (incoming) beep();
+    }
+    // Confirma entrega (individual recebida / privada legada).
+    if (call.type === "individual" && call.startedBy.id !== me.userId)
+      post(`/api/v1/calls/${call.id}/delivered`).catch(() => {});
+  }
+  connectAudio(); // abre o canal e confirma prontidão (audioReady)
+  renderCallPanel();
   renderUsers();
 }
 
-function hidePrivate(reason) {
-  logInfo(`Chamada privada encerrada (${reason || "normal"}). Voltou ao canal geral.`);
-  privateCall = null;
-  privateSpeaker = null;
-  resetPttToggle("chamada privada encerrada");
+function hideCall(reason) {
+  if (!currentCall) return;
+  logInfo(`Chamada encerrada (${reason || "normal"}). ` +
+    (messageMode() ? "Voltou ao modo mensagem." : "Voltou ao canal geral."));
+  currentCall = null;
+  callSpeaker = null;
+  announcedCallId = null;
+  syncLegacyPrivateAlias();
+  resetPttToggle("chamada encerrada");
   document.body.classList.remove("in-private");
   $("privateBox").hidden = true;
   $("status").textContent = reason === "timeout"
-    ? "Chamada privada encerrada por inatividade. Você voltou ao canal geral. 🎧"
-    : "Chamada privada encerrada. Você voltou ao canal geral. 🎧";
-  $("pttHint").textContent = "Toque uma vez para transmitir e toque novamente para parar. A tecla espaço faz o mesmo.";
+    ? "Chamada encerrada por inatividade."
+    : messageMode()
+      ? "Chamada encerrada. Voltou ao modo mensagem de voz. 🎙️"
+      : "Chamada encerrada. Você voltou ao canal geral. 🎧";
+  if (messageMode()) disconnectAudio(); // volta ao modo mensagem
   updatePttUi(false);
   beep([660]);
+  renderCallPanel();
   renderUsers();
-  playVoiceQueue(); // mensagens aguardando tocam ao voltar ao geral
+  playVoiceQueue(); // mensagens aguardando tocam ao sair da chamada
 }
 
-async function startPrivateCall(targetId) {
-  logInfo(`Central: chamando ${userLabel(targetId)} no privado…`);
-  const r = await post("/api/v1/calls/private", { targetId });
-  if (r.error) { logWarn(`Chamada privada recusada: ${r.error.code || r.error.message}`); return alert(r.error.message); }
-  if (!privateCall) showPrivate(r.call, false);
+async function startGroupCall() {
+  logInfo("Chamada em grupo: pedindo ao servidor…");
+  connectAudioSoon();
+  const r = await post("/api/v1/calls/group");
+  if (r.error) {
+    logWarn(`Chamada em grupo recusada: ${r.error.code || r.error.message}`);
+    if (messageMode() && !currentCall) disconnectAudio();
+    return alert(r.error.message);
+  }
+  if (!currentCall || currentCall.id !== r.call.id) showCall(r.call);
+  else { currentCall = r.call; renderCallPanel(); }
+}
+async function startIndividualCall(toId) {
+  logInfo(`Chamada individual: chamando ${userLabel(toId)}…`);
+  connectAudioSoon();
+  const r = await post("/api/v1/calls/individual", { toId });
+  if (r.error) {
+    logWarn(`Chamada individual recusada: ${r.error.code || r.error.message}`);
+    if (messageMode() && !currentCall) disconnectAudio();
+    return alert(r.error.message);
+  }
+  if (!currentCall || currentCall.id !== r.call.id) showCall(r.call);
+}
+// Abre o canal já no clique (prontidão chega junto com a chamada);
+// showCall chama connectAudio de novo, sem duplicar.
+function connectAudioSoon() {
+  connectAudio(true); // força abrir já no clique de chamar
 }
 
+$("groupCallBtn").onclick = startGroupCall;
+$("callTalkBtn").onclick = () => toggleTalk("botão da chamada");
+$("callLeaveBtn").onclick = async () => {
+  if (!currentCall) return;
+  logInfo("Saindo da chamada em grupo (ela continua para os outros).");
+  const r = await post(`/api/v1/calls/${currentCall.id}/leave`);
+  if (r.error) return alert(r.error.message);
+  hideCall("left");
+};
+$("callEndBtn").onclick = async () => {
+  if (!currentCall) return;
+  logInfo("Encerrando a chamada pelo botão.");
+  const r = await post(`/api/v1/calls/${currentCall.id}/end`);
+  if (r.error) return alert(r.error.message);
+  // O evento call-ended confirma e restaura a tela.
+};
 $("endCallBtn").onclick = async () => {
-  if (privateCall) { logInfo("Encerrando chamada privada pelo botão."); await post(`/api/v1/calls/${privateCall.id}/end`); }
-  // O evento private-call-ended confirma e restaura a tela.
+  if (currentCall) await post(`/api/v1/calls/${currentCall.id}/end`);
 };
 
 // ----- mensagens de voz gravadas (geral + privado) -----
@@ -744,7 +938,7 @@ function enqueueVoiceMessages(messages) {
 }
 
 async function playVoiceQueue() {
-  if (voicePlaying || privateCall || !voiceQueue.length) return;
+  if (voicePlaying || currentCall || !voiceQueue.length) return;
   voicePlaying = true;
   const message = voiceQueue[0];
   $("voiceBox").hidden = false;
@@ -1099,7 +1293,9 @@ async function refreshAudit() {
     const li = document.createElement("li");
     const when = new Date(t.startedAt).toLocaleString("pt-BR",
       { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const scope = t.scope === "private" ? `🔒 privado com ${t.peer?.name || "?"}` : "📢 geral";
+    const scope = t.scope === "group" ? "📞 grupo"
+      : t.scope === "individual" ? `📞 individual com ${t.peer?.name || "?"}`
+      : t.scope === "private" ? `🔒 privado com ${t.peer?.name || "?"}` : "📢 geral";
     const text = document.createElement("span");
     text.textContent = `${when} · ${t.speaker?.name || "?"} · ${scope} · ` +
       `${(t.durationMs / 1000).toFixed(1)}s · ${t.listeners} ouvinte(s)` +
@@ -1146,6 +1342,8 @@ function applyModeUi() {
   $("modePillText").textContent =
     mode === "message" ? "Mensagens" : mode === "hybrid" ? "Híbrido" : "Ao vivo";
   $("messagePanel").hidden = mode === "live";
+  if (me) renderCallPanel();
+  else $("callPanel").hidden = !callsEnabled();
   $("messageRecordRow").hidden = mode !== "hybrid";
   $("messageModeNote").textContent = mode === "message"
     ? "um toque grava · outro envia" : "gravar e enviar quando quiser";
@@ -1163,6 +1361,7 @@ async function loadConfig() {
     `protocolo ${c.protocolVersion || 1}, PIN ${c.pinRequired ? "exigido" : "não exigido"}, ` +
     `central ${c.operatorAvailable ? "disponível" : "indisponível"}, ` +
     `ao vivo ${c.features?.liveAudio ? "ligado" : "desativado"}, ` +
+    `chamadas ${c.features?.groupCall ? "ligadas" : "desligadas"}, ` +
     `gravação ${c.recordingEnabled ? "LIGADA" : "desligada"}.`);
   config = c;
   applyModeUi();
@@ -1219,29 +1418,53 @@ function connectEvents() {
     if (ev.type === "floor") {
       speaker = ev.speaker;
       logInfo(speaker ? `Floor geral: ${userLabel(speaker)} está falando.` : "Floor geral livre.");
-      if (!privateCall && speaker !== me.userId && (pttOn || transmitting))
+      if (!currentCall && speaker !== me.userId && (pttOn || transmitting))
         resetPttToggle("floor geral perdido ou liberado");
       renderUsers();
     }
-    if (ev.type === "private-call-incoming") {
-      // Ouvir é automático: bipe, voz pelo canal de áudio, mic mudo.
-      showPrivate(ev.call, true);
-      post(`/api/v1/calls/${ev.call.id}/delivered`);
+    // Chamadas (grupo/individual): entrar ouvindo é automático.
+    if (ev.type === "call-started") {
+      showCall(ev.call, { incoming: ev.call.startedBy.id !== me.userId });
     }
-    if (ev.type === "private-call-started" && !privateCall) showPrivate(ev.call, false);
+    if (ev.type === "call-updated") {
+      if (currentCall?.id === ev.call.id) {
+        const notReady = ev.call.participants.filter((u) => !u.audioReady);
+        logInfo(`Chamada atualizada: ${ev.call.participants.length} participante(s)` +
+          (notReady.length
+            ? `; sem áudio pronto: ${notReady.map((u) => u.name).join(", ")}`
+            : "; todos com áudio pronto") + ".");
+        currentCall = ev.call;
+        callSpeaker = ev.call.speaker || null;
+        syncLegacyPrivateAlias();
+        renderCallPanel();
+        renderUsers();
+      } else if (!currentCall &&
+          ev.call.participants.some((u) => u.id === me.userId)) {
+        showCall(ev.call, { incoming: true });
+      }
+    }
+    if (ev.type === "call-floor") {
+      if (currentCall?.id === ev.callId) {
+        callSpeaker = ev.speaker;
+        if (ev.call) currentCall = ev.call;
+        syncLegacyPrivateAlias();
+        logInfo(callSpeaker
+          ? `Floor da chamada: ${userLabel(callSpeaker)} está falando.`
+          : "Floor da chamada livre.");
+        if (callSpeaker !== me.userId && (pttOn || transmitting))
+          resetPttToggle("floor da chamada perdido ou liberado");
+        renderCallPanel();
+        renderUsers();
+      }
+    }
+    if (ev.type === "call-ended" && currentCall?.id === ev.call.id)
+      hideCall(ev.reason);
+    // Eventos legados da chamada privada: o servidor emite os dois;
+    // com call-* presente, private-* é só confirmação (sem duplicar).
     if (ev.type === "private-call-delivered") {
-      logInfo(`Chamada privada entregue para ${ev.call.target.name}.`);
-      $("status").textContent = `✅ ${ev.call.target.name} recebeu a chamada. Toque no botão para falar.`;
+      logInfo(`Chamada entregue para ${ev.call.target?.name || "o colaborador"}.`);
+      $("status").textContent = "✅ Chamada entregue. Toque em Falar para falar.";
     }
-    if (ev.type === "private-floor") {
-      privateSpeaker = ev.speaker;
-      logInfo(privateSpeaker ? `Floor privado: ${userLabel(privateSpeaker)} está falando.` : "Floor privado livre.");
-      if (privateSpeaker !== me.userId && (pttOn || transmitting))
-        resetPttToggle("floor privado perdido ou liberado");
-      renderUsers();
-    }
-    if (ev.type === "private-call-ended" && privateCall?.id === ev.call.id)
-      hidePrivate(ev.reason);
     // Mensagem de voz (geral/privado): toca sozinha, sem interação.
     if (ev.type === "voice-message-pending") {
       enqueueVoiceMessages([ev.message]);
@@ -1258,6 +1481,16 @@ function connectEvents() {
     if (ev.type === "connected") {
       logInfo("Servidor confirmou a conexão de eventos (connected).");
       if (ev.config) { config = ev.config; applyModeUi(); }
+      // Ressincroniza a chamada após queda/reconexão do SSE.
+      if (ev.call && currentCall?.id !== ev.call.id)
+        showCall(ev.call, { incoming: ev.call.startedBy.id !== me.userId });
+      else if (ev.call && currentCall?.id === ev.call.id) {
+        currentCall = ev.call; // resumo fresco após reconexão
+        callSpeaker = ev.call.speaker || null;
+        syncLegacyPrivateAlias();
+        renderCallPanel();
+      } else if (!ev.call && currentCall)
+        hideCall("ended");
       enqueueVoiceMessages(ev.pendingMessages);
       refreshMessageList();
     }
@@ -1279,8 +1512,10 @@ function setupSession(joined) {
   users.set(me.userId, joined.user);
   for (const p of joined.peers) users.set(p.id, p);
   speaker = joined.speaker;
-  privateCall = null;
-  privateSpeaker = null;
+  currentCall = null;
+  callSpeaker = null;
+  announcedCallId = null;
+  syncLegacyPrivateAlias();
   resetPttToggle("nova sessão");
   document.body.classList.remove("in-private");
   $("privateBox").hidden = true;
@@ -1300,11 +1535,13 @@ function setupSession(joined) {
       ? "Você é a central 🎧 — grave para o Geral ou para um colaborador; respostas tocam sozinhas."
       : "Você está na sala. Mensagens chegam e tocam sozinhas; toque no botão para gravar.")
     : me.role === "operator"
-      ? "Você é a central 🎧 — Privado ou Msg em cada colaborador."
-      : "Você está na sala. Se a central chamar ou mandar mensagem, você ouve automaticamente. 🎧";
+      ? "Você é a central 🎧 — Chamar ou Msg em cada pessoa."
+      : "Você está na sala. Se chamarem ou mandarem mensagem, você ouve automaticamente. 🎧";
   $("pttBtn").disabled = false;
   updatePttUi(false);
   renderUsers();
+  // Grupo em andamento ao entrar: já entra ouvindo (bipe + canal).
+  if (joined.call) showCall(joined.call, { incoming: true });
   if (me.role === "operator") {
     $("operatorBox").hidden = false;
     refreshSentMessages();
@@ -1387,9 +1624,24 @@ function resetPttToggle(reason) {
   if (wasOn && reason) logInfo(`PTT: transmissão desligada localmente (${reason}); microfone liberado.`);
 }
 
+// Floor atual: dentro de chamada é o da sessão; fora, o geral.
+function floorStartPath() {
+  return currentCall ? `/api/v1/calls/${currentCall.id}/ptt/start` : "/api/v1/ptt/start";
+}
+function floorStopPath() {
+  return currentCall ? `/api/v1/calls/${currentCall.id}/ptt/stop` : "/api/v1/ptt/stop";
+}
+function iAmSpeaking() {
+  return currentCall ? callSpeaker === me.userId : speaker === me.userId;
+}
+function setMySpeaker(on) {
+  if (currentCall) { callSpeaker = on ? me.userId : null; syncLegacyPrivateAlias(); }
+  else speaker = on ? me.userId : null;
+}
+
 async function startTalk(source = "toque") {
   if (!me || pttOn) return;
-  if (privateCall ? privateSpeaker === me.userId : speaker === me.userId) {
+  if (iAmSpeaking()) {
     pttOn = true;
     updatePttUi(true);
     return;
@@ -1399,10 +1651,11 @@ async function startTalk(source = "toque") {
   updatePttUi(false, true);
   // Microfone real só é capturado DEPOIS do floor concedido: floor
   // negado não captura nada e não monopoliza o dispositivo.
-  logInfo(`PTT: toque para falar (${source}); pedindo floor (${privateCall ? "privado" : "geral"})…`);
+  const scopeLabel = currentCall ? currentCall.type : "geral";
+  logInfo(`PTT: toque para falar (${source}); pedindo floor (${scopeLabel})…`);
   let r;
   try {
-    r = await post("/api/v1/ptt/start");
+    r = await post(floorStartPath());
   } catch (err) {
     if (seq === pttSeq) {
       pttOn = false;
@@ -1415,28 +1668,30 @@ async function startTalk(source = "toque") {
   // Toque seguinte enquanto o servidor respondia: cancela tudo e
   // devolve o floor se ele chegou a ser concedido.
   if (!pttOn || seq !== pttSeq) {
-    if (r.granted) await post("/api/v1/ptt/stop").catch(() => {});
+    if (r.granted) await post(floorStopPath()).catch(() => {});
     return;
   }
   if (!r.granted) {
     pttOn = false;
     updatePttUi(false);
     logWarn("PTT: floor negado (canal ocupado); microfone não capturado.");
-    $("status").textContent = privateCall
-      ? "A central está falando — aguarde para responder."
+    $("status").textContent = currentCall
+      ? "Alguém está falando na chamada — aguarde sua vez."
       : "Canal ocupado — aguarde sua vez.";
     return;
   }
-  logInfo(`PTT: floor concedido (${r.scope || (privateCall ? "private" : "general")}).`);
-  if (!audioReady)
-    logWarn("PTT: canal de áudio ainda não pronto; a voz pode não sair até reconectar.");
-  if (r.scope === "private") privateSpeaker = me.userId; else speaker = me.userId;
+  logInfo(`PTT: floor concedido (${r.scope || scopeLabel}).`);
+  if (!audioReady) {
+    logWarn("PTT: canal de áudio ainda não pronto; abrindo/reconectando…");
+    connectAudio(true);
+  }
+  setMySpeaker(true);
   renderUsers();
   const micOk = await setMic(true); // captura o mic e envia PCM pelo WebSocket
   if (!pttOn || seq !== pttSeq) {
     // Desligou durante a captura: setMic já liberou; devolve o floor.
-    await post("/api/v1/ptt/stop").catch(() => {});
-    if (r.scope === "private") privateSpeaker = null; else speaker = null;
+    await post(floorStopPath()).catch(() => {});
+    setMySpeaker(false);
     renderUsers();
     return;
   }
@@ -1444,8 +1699,8 @@ async function startTalk(source = "toque") {
     // Sem microfone não há transmissão: devolve o floor na hora.
     pttOn = false;
     clearPttMaxTimer();
-    if (r.scope === "private") privateSpeaker = null; else speaker = null;
-    await post("/api/v1/ptt/stop").catch(() => {});
+    setMySpeaker(false);
+    await post(floorStopPath()).catch(() => {});
     updatePttUi(false);
     renderUsers();
     return;
@@ -1457,31 +1712,32 @@ async function startTalk(source = "toque") {
 async function stopTalk(reason = "toque seguinte") {
   if (!me) { resetPttToggle(reason); return; }
   const wasOn = pttOn || transmitting;
-  const talking = privateCall ? privateSpeaker === me.userId : speaker === me.userId;
+  const talking = iAmSpeaking();
+  const stopPath = floorStopPath();
   pttOn = false;
   pttSeq++;
   clearPttMaxTimer();
   await setMic(false); // para a captura e libera o microfone
-  if (privateCall && privateSpeaker === me.userId) privateSpeaker = null;
-  else if (speaker === me.userId) speaker = null;
+  if (talking) setMySpeaker(false);
   updatePttUi(false);
   renderUsers();
   if (!wasOn && !talking) return;
   logInfo(`PTT: transmissão desligada (${reason}); liberando o floor.`);
-  await post("/api/v1/ptt/stop").catch((err) =>
+  await post(stopPath).catch((err) =>
     logWarn(`PTT: liberar floor falhou (${err.message}); microfone já liberado.`));
   renderUsers();
 }
 
 function toggleTalk(source = "toque") {
   if (!me || $("pttBtn").disabled) return;
-  if (messageMode()) {
+  // Em chamada, o botão principal é Falar/Parar (mesmo no modo
+  // mensagem); fora dela, modo mensagem grava e live transmite.
+  if (!currentCall && messageMode()) {
     logInfo(`Mensagem: toque para ${messageRecording ? "parar e enviar" : "gravar"} (${source}).`);
     toggleRecording();
     return;
   }
-  if (pttOn || transmitting ||
-      (privateCall ? privateSpeaker === me.userId : speaker === me.userId)) {
+  if (pttOn || transmitting || iAmSpeaking()) {
     logInfo(`PTT: toque para parar (${source}).`);
     stopTalk(source === "espaço" ? "tecla espaço" : "toque seguinte");
   } else {

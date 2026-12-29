@@ -47,15 +47,16 @@ test("floor negado não captura microfone e limpa o estado ligado", () => {
 test("desligar libera mic e floor; falha de mic devolve o floor", () => {
   assert.match(app, /async function stopTalk\(reason = "toque seguinte"\)/);
   assert.match(app, /await setMic\(false\); \/\/ para a captura e libera o microfone/);
-  assert.match(app, /post\("\/api\/v1\/ptt\/stop"\)/);
+  assert.match(app, /function floorStopPath\(\)/);
+  assert.match(app, /calls\/\$\{currentCall\.id\}\/ptt\/stop/);
   assert.match(app, /const micOk = await setMic\(true\)/);
-  assert.match(app, /if \(!micOk\) \{[\s\S]*?post\("\/api\/v1\/ptt\/stop"\)/);
+  assert.match(app, /if \(!micOk\) \{[\s\S]*?post\(floorStopPath\(\)\)/);
   assert.match(app, /stopMicStream\(stream, "fim da transmissão"\)/);
 });
 
 test("cancelamento durante pedido/captura não deixa transmissão presa", () => {
   assert.match(app, /let pttSeq = 0;/);
-  assert.match(app, /if \(!pttOn \|\| seq !== pttSeq\) \{[\s\S]*?post\("\/api\/v1\/ptt\/stop"\)/);
+  assert.match(app, /if \(!pttOn \|\| seq !== pttSeq\) \{[\s\S]*?post\(floorStopPath\(\)\)/);
   assert.match(app, /transmissão desligada durante a captura/);
 });
 
@@ -65,7 +66,7 @@ test("limite de 60s, queda de conexão e perda de floor desligam", () => {
   assert.match(app, /stopTalk\("limite de 60s"\)/);
   assert.match(app, /conexão de áudio caiu; encerrando transmissão/);
   assert.match(app, /resetPttToggle\("floor geral perdido ou liberado"\)/);
-  assert.match(app, /resetPttToggle\("floor privado perdido ou liberado"\)/);
+  assert.match(app, /resetPttToggle\("floor da chamada perdido ou liberado"\)/);
   assert.match(app, /resetPttToggle\("página fechando"\)/);
   assert.match(app, /stopTalk\("página oculta"\)/);
 });

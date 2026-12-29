@@ -81,7 +81,7 @@ function listAudit({ from, to, person, limit = 100 } = {}) {
     if (Number.isFinite(fromMs) && started < fromMs) return false;
     if (Number.isFinite(toMs) && started > toMs) return false;
     if (needle) {
-      const people = [e.speaker, e.peer].filter(Boolean);
+      const people = [e.speaker, e.peer, ...(e.participants || [])].filter(Boolean);
       const hit = people.some((p) =>
         p.id === person || normalize(p.name).includes(needle));
       if (!hit) return false;
@@ -105,11 +105,12 @@ function csvCell(value) {
 function auditToCsv(transmissions) {
   const header = [
     "id", "inicio", "fim", "duracao_ms", "quem_falou", "papel",
-    "escopo", "par", "frames", "bytes", "ouvintes", "resultado", "gravacao",
+    "escopo", "par", "participantes", "frames", "bytes", "ouvintes", "resultado", "gravacao",
   ].join(";");
   const lines = transmissions.map((e) => [
     e.id, e.startedAt, e.endedAt, e.durationMs,
     e.speaker?.name, e.speaker?.role, e.scope, e.peer?.name || "",
+    (e.participants || []).map((u) => u.name).join(", "),
     e.frames, e.bytes, e.listeners, e.result, e.recording || "",
   ].map(csvCell).join(";"));
   return [header, ...lines].join("\n") + "\n";

@@ -6,7 +6,7 @@
 // tests/cliente-audio.test.js. Reescrito na v1.0.0 para os
 // equivalentes atuais: quem decide quem ouve é o servidor (floor),
 // o cliente só envia PCM com o floor concedido e só abre o canal de
-// áudio quando o /config liga o ao vivo (modo live/hybrid).
+// áudio quando há canal (geral ao vivo ou chamada, v1.1.0).
 const { test } = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
@@ -32,7 +32,8 @@ test("frames só saem com transmissão ligada e canal pronto", () => {
   assert.match(app, /audioWs\.readyState === WebSocket\.OPEN/);
 });
 
-test("canal de áudio só abre se o servidor ligar o ao vivo", () => {
-  assert.match(app, /function connectAudio\(\) \{\n  if \(!me\) return;\n  if \(!liveEnabled\(\)\)/);
-  assert.match(app, /Modo mensagem: canal de áudio ao vivo não aberto/);
+test("canal de áudio só abre se houver canal (geral ou chamada)", () => {
+  assert.match(app, /function connectAudio\(force = false\) \{\n  if \(!me\) return;\n  if \(!audioChannelEnabled\(\)\)/);
+  assert.match(app, /Modo mensagem: canal de áudio abre ao entrar numa chamada/);
+  assert.match(app, /function disconnectAudio\(\)/);
 });

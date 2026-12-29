@@ -8,12 +8,19 @@
 //   (OPERATOR_PASSWORD). Sem essa variável, o papel operator fica
 //   indisponível — nunca existe senha padrão.
 // - Presença e controle de quem fala (floor) em memória
-// - Chamada privada central -> colaborador: só os dois recebem
-//   sinalização/áudio; o colaborador ouve automaticamente (cliente),
-//   microfone mudo, botão PTT só para responder
+// - Chamadas (v1.1.0, capacidade ADITIVA sobre qualquer modo,
+//   inclusive "message"): sessão em GRUPO (todos os presentes, quem
+//   entra durante entra ouvindo) e INDIVIDUAL (só o par, qualquer
+//   par neste teste; central<->colaborador quando houver central).
+//   Quem recebe ouve automaticamente (cliente abre o canal de áudio
+//   e confirma prontidão), microfone mudo, botão de falar por toque
+//   alternado só dentro da chamada. Desligável com SENTINELA_CALLS=0.
+//   A chamada privada antiga central->colaborador continua como alias
+//   interno (sessão individual legada, eventos private-* mantidos).
 // - MODO DE COMUNICAÇÃO dirigido pelo servidor (v1.0.0, SENTINELA_MODE):
 //   "message" (padrão) = mensagens de voz gravadas como modo principal
-//   e voz ao vivo DESATIVADA por configuração; "live" = só ao vivo;
+//   e voz ao vivo GERAL desativada por configuração (chamadas em
+//   grupo/individual continuam disponíveis, ver acima); "live" = só ao vivo;
 //   "hybrid" = os dois. O cliente lê o modo/features em GET /config
 //   (e no snapshot que o /join devolve) e se adapta sem novo APK:
 //   reativar o ao vivo é trocar a variável no servidor, sem deploy de
@@ -94,6 +101,18 @@ function communicationMode() {
 function liveEnabled() {
   return communicationMode() !== "message";
 }
+// Chamadas em grupo/individual: ligadas por padrão em qualquer modo
+// (inclusive message, onde são a única voz ao vivo); só
+// SENTINELA_CALLS=0 (ou false/off/no) desliga.
+function callsEnabled() {
+  const raw = String(process.env.SENTINELA_CALLS ?? "").trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(raw);
+}
+// Canal de áudio disponível: voz geral ao vivo (live/hybrid) OU
+// chamadas. É isto que features.liveAudio/audio.enabled refletem.
+function audioChannelEnabled() {
+  return liveEnabled() || callsEnabled();
+}
 
 // Versão de protocolo do cliente: header X-Sentinela-Protocol ou
 // ?protocolVersion= (no /join também aceita o campo protocolVersion
@@ -133,6 +152,7 @@ function negotiationFor(clientProtocol) {
 function configSnapshot(clientProtocol = null) {
   const mode = communicationMode();
   const live = mode !== "message";
+  const calls = callsEnabled();
   return {
     version: VERSION,
     protocolVersion: PROTOCOL_VERSION,
@@ -145,8 +165,15 @@ function configSnapshot(clientProtocol = null) {
       messageReceipts: true,
       messageReplay: true,
       offlineQueue: true,
-      liveAudio: live,
-      privateCalls: live,
+      // liveAudio = canal de áudio disponível (geral ao vivo OU
+      // chamada); no modo message com chamadas ligadas é true mesmo
+      // com o floor geral desligado — quem decide o uso é o modo +
+      // groupCall/privateCall abaixo.
+      liveAudio: live || calls,
+      groupCall: calls,
+      privateCall: calls,
+      individualCall: calls, // alias de privateCall
+      privateCalls: calls,   // campo legado (plural), mesmo valor
       audit: true,
     },
     capabilities: {
@@ -156,6 +183,7 @@ function configSnapshot(clientProtocol = null) {
       voiceMessageMaxDurationSec: VOICE_MAX_DURATION_SEC,
       voiceMessageMimeTypes: Object.keys(VOICE_FORMATS),
       privateCallTimeoutMs: privateTimeoutMs(),
+      callTimeoutMs: privateTimeoutMs(),
     },
     // Orientações para o cliente montar a tela sem regra fixa no APK.
     clientGuidance: {
@@ -168,12 +196,25 @@ function configSnapshot(clientProtocol = null) {
         collaborator: ["general", "operator"],
         operator: ["general", "collaborator"],
       },
+      // Chamadas: entrar ouvindo automaticamente ao receber
+      // call-started (abrir o WS de áudio e confirmar prontidão) e
+      // falar por toque alternado dentro da chamada.
+      calls: {
+        group: calls,
+        individual: calls,
+        autoJoinListen: calls,
+        toggleTalk: calls,
+      },
     },
     negotiation: negotiationFor(clientProtocol),
     // Voz ao vivo pelo servidor (WebSocket + PCM), sem WebRTC/TURN.
-    // enabled=false no modo message: nem tente abrir o canal.
+    // enabled=true quando há canal: geral ao vivo (live/hybrid) ou
+    // chamadas (qualquer modo). No modo message, abrir o canal só
+    // para chamada — frame fora de chamada é rejeitado no servidor.
     audio: {
-      enabled: live,
+      enabled: live || calls,
+      forGeneralLive: live,
+      forCalls: calls,
       transport: "websocket",
       path: "/api/v1/audio",
       format: "pcm_s16le",
@@ -190,6 +231,7 @@ function configSnapshot(clientProtocol = null) {
     // indisponível (sem senha padrão, por segurança).
     operatorAvailable: !!process.env.OPERATOR_PASSWORD,
     privateCallTimeoutMs: privateTimeoutMs(),
+    callsEnabled: calls,
     voiceMessage: {
       maxBytes: voiceMaxBytes(),
       ttlMs: voiceTtlMs(),
@@ -452,10 +494,10 @@ function clampDurationSec(raw) {
   return Math.round(Math.min(n, VOICE_MAX_DURATION_SEC) * 10) / 10;
 }
 
-const presence = new Map(); // userId -> { name, role, lastSeen, sse:Set<res> }
+const presence = new Map(); // userId -> { name, role, lastSeen, sse:Set<res>, audioReady }
 let speaker = null;         // userId transmitindo no canal GERAL
-const calls = new Map();    // callId -> chamada privada ativa
-const userCall = new Map(); // userId -> callId
+const calls = new Map();    // callId -> sessão de chamada ativa (grupo/individual)
+const userCall = new Map(); // userId -> callId (no máximo uma chamada por pessoa)
 // Relay de voz: o estado de floor/chamada daqui decide quem ouve;
 // o cliente nunca informa escopo (ver src/audio-relay.js).
 const relay = new AudioRelay({
@@ -466,26 +508,71 @@ const relay = new AudioRelay({
   },
   publicUser,
   floorOf(userId) {
-    // Modo message: nenhum frame ao vivo é repassado, mesmo se um
-    // cliente antigo abrir o canal e mandar PCM (defesa em profundidade;
-    // o upgrade já é recusado e o ptt/start não concede).
-    if (!liveEnabled()) return null;
     const call = currentCallOf(userId);
     if (call) {
-      if (call.speaker !== userId) return null;
-      return { scope: "private", callId: call.id,
-        peerId: call.operatorId === userId ? call.targetId : call.operatorId };
+      // Dentro de chamada o áudio só sai com o floor da sessão e
+      // com as chamadas ligadas — vale também no modo message.
+      if (!callsEnabled() || call.speaker !== userId) return null;
+      touchCall(call); // falar conta como atividade (timeout)
+      const peerId = call.type === "individual"
+        ? [...call.participants.keys()].find((id) => id !== userId) || null
+        : null;
+      return {
+        scope: call.legacyPrivate ? "private" : call.type,
+        callId: call.id,
+        peerId,
+        participants: [...call.participants.values()]
+          .map((u) => ({ id: u.id, name: u.name, role: u.role })),
+      };
     }
+    // Fora de chamada: só o floor geral dos modos live/hybrid.
+    // No modo message nenhum frame é repassado (defesa em
+    // profundidade; o ptt/start geral também não concede).
+    if (!liveEnabled()) return null;
     return speaker === userId ? { scope: "general" } : null;
   },
+  // Motivo da rejeição p/ log do relay (frame fora de chamada no
+  // modo message é o caso novo: canal aberto, mas sem sessão).
+  floorRejectionReason(userId) {
+    const call = currentCallOf(userId);
+    if (call) return callsEnabled()
+      ? "sem floor na chamada" : "chamadas desligadas (SENTINELA_CALLS=0)";
+    return liveEnabled()
+      ? "sem floor"
+      : "fora de chamada no modo mensagem (frame rejeitado)";
+  },
   recipientsOf(userId, floor) {
-    if (floor.scope === "private") return [floor.peerId];
-    // Geral: todos os outros que não estão em chamada privada.
+    // Destinatários decididos pelo servidor a partir da sessão:
+    // grupo = outros participantes; individual/privado = só o par.
+    if (floor.callId) {
+      const call = calls.get(floor.callId);
+      if (!call || !call.participants.has(userId)) return [];
+      return [...call.participants.keys()].filter((id) => id !== userId);
+    }
+    // Geral: todos os outros que não estão em chamada.
     return [...presence.keys()].filter((id) => id !== userId && !userCall.has(id));
   },
   touchPresence(userId) {
     const p = presence.get(userId);
     if (p) p.lastSeen = Date.now();
+  },
+  // Handshake/prontidão: WS autenticado = audioReady; última conexão
+  // fechada = sem canal pronto. Se estiver em chamada, os
+  // participantes recebem call-updated com o novo audioReady.
+  onAudioReady(userId, ready) {
+    const p = presence.get(userId);
+    if (!p || p.audioReady === ready) return;
+    p.audioReady = ready;
+    const call = currentCallOf(userId);
+    if (call) {
+      logCallReadiness(call, ready
+        ? `${p.name} confirmou áudio pronto`
+        : `${p.name} ficou sem canal de áudio pronto`);
+      pushCallEvent("call-updated", call);
+    }
+  },
+  callSummaryFor(userId) {
+    return callSummary(currentCallOf(userId));
   },
 });
 let seq = 0;                // sequência dos eventos
@@ -519,13 +606,17 @@ function eventsFor(userId, cursor) {
 
 // ---------- presença / status ----------
 function statusOf(userId) {
-  if (userCall.has(userId)) return "private"; // em chamada privada (ocupado)
+  const call = currentCallOf(userId);
+  // Individual mantém o status público legado "private" (ocupado, sem
+  // revelar com quem); grupo tem status próprio "group".
+  if (call) return call.type === "group" ? "group" : "private";
   if (speaker === userId) return "speaking";
   return "online";
 }
 function publicUser(id) {
   const p = presence.get(id);
-  return p ? { id, name: p.name, role: p.role, status: statusOf(id) } : null;
+  return p ? { id, name: p.name, role: p.role, status: statusOf(id),
+    audioReady: !!p.audioReady } : null;
 }
 function usersOnline() {
   return [...presence.keys()].map(publicUser);
@@ -535,77 +626,301 @@ function pushStatus(userId) {
   if (u) pushEvent("user-status", { user: u });
 }
 
-// ---------- chamada privada ----------
-function callSummary(call) {
+// ---------- chamadas em grupo e individual (v1.1.0) ----------
+// Uma sessão por pessoa. Grupo: todos os presentes (exceto quem está
+// em individual, que fica isolado) e quem entra na sala durante a
+// chamada entra ouvindo. Individual: só o par recebe eventos/áudio;
+// terceiro só vê o status público "private" (ocupado).
+// A chamada privada antiga é uma individual com legacyPrivate=true:
+// mesmo isolamento, eventos private-* e campos operator/target.
+function participantSnapshot(userId) {
+  const p = presence.get(userId);
+  return p ? { id: userId, name: p.name, role: p.role } : null;
+}
+function callSummary(call, extra = {}) {
   if (!call) return null;
-  return {
+  const participants = [...call.participants.values()].map((u) => {
+    const current = participantSnapshot(u.id) || u;
+    return { id: current.id, name: current.name, role: current.role,
+      audioReady: !!presence.get(u.id)?.audioReady };
+  });
+  const summary = {
     id: call.id,
-    operator: publicUser(call.operatorId) || { id: call.operatorId, name: call.operatorName, role: "operator" },
-    target: publicUser(call.targetId) || { id: call.targetId, name: call.targetName, role: "collaborator" },
+    type: call.type, // "group" | "individual"
+    startedBy: { ...call.startedBy },
     startedAt: call.startedAt,
-    deliveredAt: call.deliveredAt,
-    speaker: call.speaker, // quem transmite dentro do privado (ou null)
+    participants,
+    speaker: call.speaker, // quem transmite na sessão (ou null)
+    ...extra,
   };
+  if (call.legacyPrivate) {
+    // Campos legados da chamada privada central->colaborador.
+    summary.operator = publicUser(call.operatorId) ||
+      { id: call.operatorId, name: call.operatorName, role: "operator" };
+    summary.target = publicUser(call.targetId) ||
+      { id: call.targetId, name: call.targetName, role: "collaborator" };
+    summary.deliveredAt = call.deliveredAt;
+  } else if (call.deliveredAt) {
+    summary.deliveredAt = call.deliveredAt;
+  }
+  return summary;
+}
+// Resumo no campo legado privateCall: só a chamada privada antiga
+// aparece nele; sessões novas vão no campo `call`.
+function legacyPrivateSummary(call) {
+  return call && call.legacyPrivate ? callSummary(call) : null;
 }
 function currentCallOf(userId) {
   const id = userCall.get(userId);
   return id ? calls.get(id) || null : null;
 }
+function activeGroupCall() {
+  for (const call of calls.values()) if (call.type === "group") return call;
+  return null;
+}
 function touchCall(call) { call.lastActivityAt = Date.now(); }
+function callParticipantIds(call) { return [...call.participants.keys()]; }
+
+// Log do servidor (sem segredos): quem está sem canal pronto numa
+// chamada é a causa clássica de "não ouvi nada".
+function logCallReadiness(call, note) {
+  const notReady = [...call.participants.values()]
+    .filter((u) => !presence.get(u.id)?.audioReady)
+    .map((u) => u.name);
+  console.log(`[chamada] ${call.type} ${call.id.slice(0, 8)}: ${note}; ` +
+    (notReady.length
+      ? `sem áudio pronto: ${notReady.join(", ")}`
+      : "todos com áudio pronto"));
+}
+
+// Evento da sessão: grupo vai para todos os participantes;
+// individual, só para o par. `to` explícito sobrescreve (ex.: quem
+// acabou de sair recebe o próprio call-ended).
+function pushCallEvent(type, call, extra = {}, to = null) {
+  return pushEvent(type, { call: callSummary(call), ...extra },
+    { to: to || callParticipantIds(call) });
+}
+function pushLegacyFloor(call) {
+  if (!call.legacyPrivate) return;
+  pushEvent("private-floor", { callId: call.id, speaker: call.speaker },
+    { to: [call.operatorId, call.targetId] });
+}
+
+function persistCallLog(call, patch = {}) {
+  store.updateCallLog(call.id, {
+    type: call.type,
+    startedBy: { ...call.startedBy },
+    // Participantes = todos que participaram em algum momento;
+    // finalParticipants = quem estava ao encerrar (patch no fim).
+    participants: [...call.everParticipants.values()]
+      .map((u) => ({ id: u.id, name: u.name, role: u.role })),
+    ...patch,
+  });
+}
+
+function addCallParticipant(call, userId) {
+  const snapshot = participantSnapshot(userId);
+  if (!snapshot) return false;
+  call.participants.set(userId, snapshot);
+  call.everParticipants.set(userId, snapshot);
+  userCall.set(userId, call.id);
+  touchCall(call);
+  persistCallLog(call);
+  return true;
+}
+
+// Libera o floor geral de quem entra em chamada (prioridade da
+// chamada sobre o canal geral, como no privado antigo).
+function clearGeneralFloorFor(userIds) {
+  if (speaker && userIds.includes(speaker)) {
+    const previous = speaker;
+    speaker = null;
+    relay.endTransmission(previous, "preempted");
+    pushEvent("floor", { speaker: null });
+    pushStatus(previous);
+  }
+}
+
+function createCall({ type, starterId, participantIds, legacyPrivate = false,
+    operatorId = null, targetId = null }) {
+  clearGeneralFloorFor(participantIds);
+  const starter = participantSnapshot(starterId);
+  const call = {
+    id: crypto.randomUUID(),
+    type,
+    legacyPrivate,
+    operatorId, operatorName: operatorId ? presence.get(operatorId)?.name : null,
+    targetId, targetName: targetId ? presence.get(targetId)?.name : null,
+    startedBy: starter,
+    startedAt: new Date().toISOString(),
+    startedAtMs: Date.now(),
+    deliveredAt: null,
+    speaker: null,
+    participants: new Map(),
+    everParticipants: new Map(),
+    lastActivityAt: Date.now(),
+  };
+  calls.set(call.id, call);
+  for (const id of participantIds) {
+    const snapshot = participantSnapshot(id);
+    if (!snapshot) continue;
+    call.participants.set(id, snapshot);
+    call.everParticipants.set(id, snapshot);
+    userCall.set(id, call.id);
+  }
+  const logEntry = {
+    id: call.id,
+    type,
+    startedBy: { ...starter },
+    participants: [...call.everParticipants.values()]
+      .map((u) => ({ id: u.id, name: u.name, role: u.role })),
+    startedAt: call.startedAt, deliveredAt: null,
+    endedAt: null, endReason: null, durationMs: null,
+  };
+  if (legacyPrivate) {
+    logEntry.operator = { id: operatorId, name: call.operatorName };
+    logEntry.target = { id: targetId, name: call.targetName };
+  }
+  store.appendCallLog(logEntry);
+  logCallReadiness(call,
+    `iniciada por ${starter.name} com ${call.participants.size} participante(s)`);
+  // Todos os participantes entram ouvindo automaticamente (cliente
+  // abre o WS de áudio ao receber call-started e confirma pronto).
+  pushCallEvent("call-started", call);
+  if (legacyPrivate) {
+    pushEvent("private-call-incoming", { call: callSummary(call) }, { to: targetId });
+    pushEvent("private-call-started", { call: callSummary(call) }, { to: operatorId });
+  }
+  for (const id of callParticipantIds(call)) pushStatus(id);
+  return call;
+}
 
 function endCall(call, reason = "ended") {
   if (!calls.has(call.id)) return;
   if (call.speaker) relay.endTransmission(call.speaker, "call-ended");
-  calls.delete(call.id);
-  userCall.delete(call.operatorId);
-  userCall.delete(call.targetId);
+  call.speaker = null;
+  const participantIds = callParticipantIds(call);
   const endedAt = new Date().toISOString();
-  store.updateCallLog(call.id, { endedAt, endReason: reason });
-  const summary = { ...callSummary(call), endedAt, reason };
-  // Só o par recebe o fim da chamada; o resto só vê o status voltar.
-  pushEvent("private-call-ended", { call: summary, reason },
-    { to: [call.operatorId, call.targetId] });
-  pushStatus(call.operatorId);
-  pushStatus(call.targetId);
+  const durationMs = Date.now() - call.startedAtMs;
+  const summary = callSummary(call, { endedAt, reason, durationMs });
+  calls.delete(call.id);
+  for (const id of participantIds)
+    if (userCall.get(id) === call.id) userCall.delete(id);
+  persistCallLog(call, {
+    endedAt, endReason: reason, durationMs,
+    finalParticipants: participantIds.map((id) => {
+      const u = call.participants.get(id);
+      return { id: u.id, name: u.name, role: u.role };
+    }),
+  });
+  console.log(`[chamada] ${call.type} ${call.id.slice(0, 8)} encerrada ` +
+    `(${reason}) após ${Math.round(durationMs / 100) / 10}s; ` +
+    `iniciada por ${call.startedBy.name}, ` +
+    `${call.everParticipants.size} participante(s) no total`);
+  // Grupo: todos os participantes; individual: só o par.
+  pushEvent("call-ended", { call: summary, reason }, { to: participantIds });
+  if (call.legacyPrivate)
+    pushEvent("private-call-ended", { call: summary, reason },
+      { to: [call.operatorId, call.targetId] });
+  for (const id of participantIds) pushStatus(id);
 }
 
-// Floor privado: a central tem prioridade (toma o floor do
-// colaborador, encerrando a transmissão dele); o colaborador só fala
-// com o floor livre. Retorna true se concedeu.
-function grantPrivateFloor(call, userId) {
+// Sair da sessão sem encerrar para os outros (grupo). Na individual,
+// sair encerra (o par fica sozinho). Retorna { ended }.
+function leaveCall(call, userId, reason = "left") {
+  if (!call.participants.has(userId)) return { ended: false };
+  if (call.type === "individual") {
+    endCall(call, reason);
+    return { ended: true };
+  }
+  const summaryBeforeLeave = callSummary(call);
+  const wasSpeaker = call.speaker === userId;
+  if (wasSpeaker) {
+    call.speaker = null;
+    relay.endTransmission(userId, "floor-released");
+  }
+  call.participants.delete(userId);
+  if (userCall.get(userId) === call.id) userCall.delete(userId);
   touchCall(call);
-  if (call.speaker && call.speaker !== userId && userId !== call.operatorId)
-    return false;
+  persistCallLog(call);
+  const remaining = callParticipantIds(call);
+  console.log(`[chamada] group ${call.id.slice(0, 8)}: ` +
+    `${presence.get(userId)?.name || userId} saiu; restam ${remaining.length}`);
+  if (!remaining.length) {
+    // Grupo vazio encerra; quem saiu recebe o próprio call-ended.
+    const endedAt = new Date().toISOString();
+    const durationMs = Date.now() - call.startedAtMs;
+    const summary = { ...summaryBeforeLeave, speaker: null,
+      endedAt, reason: "empty", durationMs };
+    calls.delete(call.id);
+    persistCallLog(call, { endedAt, endReason: "empty", durationMs,
+      finalParticipants: [] });
+    pushEvent("call-ended", { call: summary, reason: "empty" }, { to: userId });
+    pushStatus(userId);
+    return { ended: true };
+  }
+  if (wasSpeaker)
+    pushEvent("call-floor",
+      { callId: call.id, speaker: null, call: callSummary(call) },
+      { to: remaining });
+  pushCallEvent("call-updated", call, {}, remaining);
+  // Para quem saiu, a sessão dele acabou (o grupo continua p/ outros).
+  pushEvent("call-ended",
+    { call: callSummary(call), reason, groupContinues: true },
+    { to: userId });
+  pushStatus(userId);
+  return { ended: false };
+}
+
+// Floor da sessão: um por vez; operador preempta (toma de quem está
+// falando, encerrando a transmissão dele); os outros só com o floor
+// livre. Retorna true se concedeu.
+function grantCallFloor(call, userId) {
+  touchCall(call);
+  const isOperator = presence.get(userId)?.role === "operator";
+  if (call.speaker && call.speaker !== userId && !isOperator) return false;
   if (call.speaker && call.speaker !== userId)
     relay.endTransmission(call.speaker, "preempted");
   call.speaker = userId;
-  pushEvent("private-floor", { callId: call.id, speaker: userId },
-    { to: [call.operatorId, call.targetId] });
+  pushEvent("call-floor",
+    { callId: call.id, speaker: userId, call: callSummary(call) },
+    { to: callParticipantIds(call) });
+  pushLegacyFloor(call);
   return true;
 }
-function releasePrivateFloor(call, userId) {
+function releaseCallFloor(call, userId) {
   touchCall(call);
   if (call.speaker === userId) {
     call.speaker = null;
     relay.endTransmission(userId, "floor-released");
-    pushEvent("private-floor", { callId: call.id, speaker: null },
-      { to: [call.operatorId, call.targetId] });
+    pushEvent("call-floor",
+      { callId: call.id, speaker: null, call: callSummary(call) },
+      { to: callParticipantIds(call) });
+    pushLegacyFloor(call);
   }
 }
+// Nomes legados mantidos para o caminho privado antigo.
+const grantPrivateFloor = grantCallFloor;
+const releasePrivateFloor = releaseCallFloor;
 
 function removeUser(userId, reason = "left") {
   const p = presence.get(userId);
   if (!p) return;
   const call = currentCallOf(userId);
+  // Chamada primeiro (encerra transmissão/floor com a presença ainda
+  // válida p/ os resumos), depois fecha o canal de áudio.
+  if (call) {
+    if (call.type === "group") leaveCall(call, userId, "peer-left");
+    else endCall(call, "peer-left");
+  }
   relay.userGone(userId); // encerra transmissão e fecha o canal de áudio
   presence.delete(userId);
   for (const [token, id] of sessions) if (id === userId) sessions.delete(token);
   if (speaker === userId) { speaker = null; pushEvent("floor", { speaker: null }); }
-  if (call) endCall(call, "peer-left");
   pushEvent("user-left", { userId, reason });
 }
 
-// Presença expirada + timeout de inatividade da chamada privada.
+// Presença expirada + timeout de inatividade das chamadas.
 setInterval(() => {
   const now = Date.now();
   for (const [id, p] of [...presence]) {
@@ -637,7 +952,15 @@ function fail(res, status, code, message, extra = {}) {
 function failLiveDisabled(res, what) {
   return fail(res, 403, "live_disabled",
     `${what} desativado: o servidor está no modo mensagem de voz ` +
-    `(SENTINELA_MODE=message). Grave e envie uma mensagem de voz.`,
+    `(SENTINELA_MODE=message). Grave e envie uma mensagem de voz` +
+    (callsEnabled() ? " ou inicie uma chamada em grupo/individual." : "."),
+    { communicationMode: communicationMode() });
+}
+// Chamadas desligadas por SENTINELA_CALLS=0 (código próprio).
+function failCallsDisabled(res) {
+  return fail(res, 403, "calls_disabled",
+    "chamadas em grupo/individual desativadas neste servidor " +
+    "(SENTINELA_CALLS=0); use mensagem de voz gravada.",
     { communicationMode: communicationMode() });
 }
 function readBody(req) {
@@ -688,7 +1011,8 @@ const server = http.createServer(async (req, res) => {
   // ----- APIs públicas -----
   if (route === "GET /api/v1/health")
     return send(res, 200, { ok: true, version: VERSION,
-      protocolVersion: PROTOCOL_VERSION, communicationMode: communicationMode() });
+      protocolVersion: PROTOCOL_VERSION, communicationMode: communicationMode(),
+      callsEnabled: callsEnabled() });
 
   // Configuração para qualquer cliente: modo de comunicação, features,
   // limites e orientações (contrato dirigido pelo servidor). O cliente
@@ -737,7 +1061,18 @@ const server = http.createServer(async (req, res) => {
     const userRole = asOperator ? "operator" : "collaborator";
     const state = store.upsertUser({ id, name: clean, role: userRole, lastSeen: new Date().toISOString() });
     sessions.set(token, id);
-    presence.set(id, { name: clean, role: userRole, lastSeen: Date.now(), sse: new Set() });
+    presence.set(id, { name: clean, role: userRole, lastSeen: Date.now(),
+      sse: new Set(), audioReady: false });
+    // Chamada em grupo em andamento: quem entra na sala entra
+    // ouvindo (participante na hora; o resumo vai no campo `call`
+    // da resposta e os demais recebem call-updated).
+    const group = callsEnabled() ? activeGroupCall() : null;
+    if (group) {
+      addCallParticipant(group, id);
+      logCallReadiness(group, `${clean} entrou na sala e na chamada em grupo`);
+      pushCallEvent("call-updated", group, {},
+        callParticipantIds(group).filter((pid) => pid !== id));
+    }
     const user = publicUser(id);
     // Cadastro leve: colaborador que já entrou pode receber mensagem
     // de voz pelo nome mesmo offline depois.
@@ -756,7 +1091,8 @@ const server = http.createServer(async (req, res) => {
       room: state.room,
       peers: usersOnline().filter((u) => u.id !== id),
       speaker,
-      privateCall: null,
+      privateCall: legacyPrivateSummary(currentCallOf(id)),
+      call: callSummary(currentCallOf(id)),
       pendingMessages,
       cursor: seq,
       // Snapshot do contrato (mesmo conteúdo do GET /config, com a
@@ -775,17 +1111,22 @@ const server = http.createServer(async (req, res) => {
   if (route === "POST /api/v1/leave") { removeUser(me); return send(res, 200, { ok: true }); }
   if (route === "POST /api/v1/heartbeat")
     return send(res, 200, { ok: true, speaker, status: statusOf(me),
-      privateCall: callSummary(currentCallOf(me)),
+      privateCall: legacyPrivateSummary(currentCallOf(me)),
+      call: callSummary(currentCallOf(me)),
       communicationMode: communicationMode() });
   if (route === "GET /api/v1/presence")
     return send(res, 200, { online: usersOnline(), speaker, me: publicUser(me),
-      privateCall: callSummary(currentCallOf(me)),
+      privateCall: legacyPrivateSummary(currentCallOf(me)),
+      call: callSummary(currentCallOf(me)),
       communicationMode: communicationMode() });
   if (route === "GET /api/v1/ptt") {
     const call = currentCallOf(me);
-    return send(res, 200, { speaker, privateSpeaker: call ? call.speaker : null,
-      privateCall: callSummary(call), communicationMode: communicationMode(),
-      liveEnabled: liveEnabled() });
+    return send(res, 200, { speaker,
+      privateSpeaker: call && call.legacyPrivate ? call.speaker : null,
+      callSpeaker: call ? call.speaker : null,
+      privateCall: legacyPrivateSummary(call),
+      call: callSummary(call), communicationMode: communicationMode(),
+      liveEnabled: liveEnabled(), callsEnabled: callsEnabled() });
   }
 
   // Eventos via SSE (web e plataformas com suporte).
@@ -810,7 +1151,8 @@ const server = http.createServer(async (req, res) => {
       for (const ev of eventsFor(me, cursor))
         res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
     res.write(`id: ${seq}\ndata: ${JSON.stringify({ seq, type: "connected", speaker,
-      privateCall: callSummary(currentCallOf(me)),
+      privateCall: legacyPrivateSummary(currentCallOf(me)),
+      call: callSummary(currentCallOf(me)),
       communicationMode: communicationMode(),
       config: configSnapshot(clientProtocolVersion(req, url)),
       pendingMessages: pendingMessagesForIdentity(identityOf(me)) })}\n\n`);
@@ -838,105 +1180,180 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // ----- Chamada privada central -> colaborador -----
-  // Iniciar (somente operador). Prioridade: libera o floor geral do alvo
-  // (e do operador) mesmo se estiverem falando no canal geral.
+  // ----- Chamadas em grupo e individual (v1.1.0) -----
+  // Capacidade aditiva em qualquer modo (inclusive message, sem
+  // central): qualquer autenticado inicia. SENTINELA_CALLS=0 desliga.
+  // Resumo (summary): { id, type, startedBy, startedAt,
+  // participants:[{id,name,role,audioReady}], speaker }.
+  if (route === "POST /api/v1/calls/group") {
+    await readBody(req); // corpo opcional; consome p/ não travar o socket
+    if (!callsEnabled()) return failCallsDisabled(res);
+    const mine = currentCallOf(me);
+    if (mine && mine.type === "individual")
+      return fail(res, 409, "caller_busy",
+        "você já está em uma chamada individual; encerre-a antes de chamar em grupo",
+        { call: callSummary(mine) });
+    const existing = activeGroupCall();
+    if (existing) {
+      // Já há grupo: retorna o existente (e entra nele quem ainda
+      // não é participante, ex.: tinha saído ou estava em individual).
+      if (!existing.participants.has(me)) {
+        clearGeneralFloorFor([me]);
+        addCallParticipant(existing, me);
+        logCallReadiness(existing, `${presence.get(me).name} entrou na chamada em grupo`);
+        pushCallEvent("call-updated", existing, {},
+          callParticipantIds(existing).filter((id) => id !== me));
+        pushStatus(me);
+      }
+      return send(res, 200, { call: callSummary(existing) });
+    }
+    // Todos os presentes são participantes, exceto quem está em
+    // chamada individual (isolado: não recebe evento nem áudio).
+    const participantIds = [...presence.keys()].filter((id) => !userCall.has(id));
+    const call = createCall({ type: "group", starterId: me, participantIds });
+    return send(res, 201, { call: callSummary(call) });
+  }
+
+  if (route === "POST /api/v1/calls/individual") {
+    const body = await readBody(req);
+    if (!callsEnabled()) return failCallsDisabled(res);
+    // Destino por id (toId; targetId aceito) ou por nome (to).
+    let targetId = body.toId || body.targetId || null;
+    if (!targetId && body.to) {
+      const wanted = normalizeName(body.to);
+      let matches = [...presence.entries()]
+        .filter(([id, p]) => id !== me && normalizeName(p.name) === wanted)
+        .map(([id]) => id);
+      if (!matches.length && (wanted === "operator" || wanted === "central"))
+        matches = [...presence.entries()]
+          .filter(([id, p]) => id !== me && p.role === "operator")
+          .map(([id]) => id);
+      if (matches.length > 1)
+        return fail(res, 409, "ambiguous_target",
+          "mais de uma sessão com esse nome; chame pelo toId");
+      targetId = matches[0] || null;
+      if (!targetId)
+        return fail(res, 404, "peer_offline", "pessoa não está na sala");
+    }
+    if (!targetId)
+      return fail(res, 400, "invalid_target", "informe toId ou to (nome)");
+    if (targetId === me)
+      return fail(res, 400, "invalid_target", "não dá para chamar a si mesmo");
+    if (!presence.has(targetId))
+      return fail(res, 404, "peer_offline", "pessoa não está na sala");
+    const mine = currentCallOf(me);
+    if (mine)
+      return fail(res, 409, "caller_busy",
+        mine.type === "individual"
+          ? "você já está em uma chamada individual"
+          : "você já está em uma chamada em grupo; saia dela antes de chamar individual",
+        { call: callSummary(mine) });
+    if (userCall.has(targetId))
+      return fail(res, 409, "target_busy",
+        "a pessoa já está em uma chamada (ocupada)");
+    const call = createCall({ type: "individual", starterId: me,
+      participantIds: [me, targetId] });
+    return send(res, 201, { call: callSummary(call) });
+  }
+
+  // Chamada privada antiga central -> colaborador (alias interno:
+  // sessão individual legada, com eventos private-* e campos
+  // operator/target). Continua só-operador; com as chamadas ligadas
+  // funciona também no modo message.
   if (route === "POST /api/v1/calls/private") {
+    const { targetId } = await readBody(req);
     if (myRole !== "operator")
       return fail(res, 403, "operator_only", "somente o operador da central inicia chamada privada");
-    // Modo message: chamada privada ao vivo recusada com código próprio
-    // (o privado gravado central<->colaborador continua em /messages).
-    if (!liveEnabled()) { req.resume(); return failLiveDisabled(res, "chamada privada ao vivo"); }
-    const { targetId } = await readBody(req);
+    if (!callsEnabled()) return failCallsDisabled(res);
     const target = presence.get(targetId);
     if (!target) return fail(res, 404, "peer_offline", "colaborador não está na sala");
     if (targetId === me || target.role !== "collaborator")
       return fail(res, 400, "invalid_target", "o destino deve ser um colaborador");
-    if (userCall.has(me)) return fail(res, 409, "operator_busy", "você já está em uma chamada privada");
-    if (userCall.has(targetId)) return fail(res, 409, "target_busy", "colaborador já está em chamada privada");
-
-    if (speaker === targetId || speaker === me) {
-      const previous = speaker;
-      speaker = null;
-      relay.endTransmission(previous, "preempted");
-      pushEvent("floor", { speaker: null });
-    }
-    const call = {
-      id: crypto.randomUUID(),
-      operatorId: me, operatorName: presence.get(me).name,
-      targetId, targetName: target.name,
-      startedAt: new Date().toISOString(),
-      deliveredAt: null,
-      speaker: null,
-      lastActivityAt: Date.now(),
-    };
-    calls.set(call.id, call);
-    userCall.set(me, call.id);
-    userCall.set(targetId, call.id);
-    store.appendCallLog({
-      id: call.id,
-      operator: { id: me, name: call.operatorName },
-      target: { id: targetId, name: call.targetName },
-      startedAt: call.startedAt, deliveredAt: null, endedAt: null, endReason: null,
-    });
-    const summary = callSummary(call);
-    // Alvo: tocar bipe e abrir o áudio automaticamente (sem interação).
-    pushEvent("private-call-incoming", { call: summary }, { to: targetId });
-    pushEvent("private-call-started", { call: summary }, { to: me });
-    // Demais: só o status público muda, sem conteúdo nem destino revelado
-    // além de "em privado".
-    pushStatus(me);
-    pushStatus(targetId);
-    return send(res, 201, { call: summary });
+    if (userCall.has(me)) return fail(res, 409, "operator_busy", "você já está em uma chamada");
+    if (userCall.has(targetId)) return fail(res, 409, "target_busy", "colaborador já está em chamada");
+    const call = createCall({ type: "individual", starterId: me,
+      participantIds: [me, targetId], legacyPrivate: true,
+      operatorId: me, targetId });
+    return send(res, 201, { call: callSummary(call) });
   }
 
   if (route === "GET /api/v1/calls/current")
     return send(res, 200, { call: callSummary(currentCallOf(me)) });
 
-  // Histórico de chamadas (quem chamou quem, início/fim/entrega; sem áudio).
+  // Histórico de chamadas (quem iniciou, tipo, participantes,
+  // início/fim/duração; sem áudio). Somente operador, como antes.
   if (route === "GET /api/v1/calls/history") {
     if (myRole !== "operator")
       return fail(res, 403, "operator_only", "histórico somente para o operador da central");
     return send(res, 200, { calls: store.load().callLog || [] });
   }
 
-  const callMatch = url.pathname.match(/^\/api\/v1\/calls\/([^/]+)\/(end|delivered|ptt\/start|ptt\/stop)$/);
+  const callMatch = url.pathname.match(
+    /^\/api\/v1\/calls\/([^/]+)\/(end|leave|delivered|ptt\/start|ptt\/stop)$/);
   if (req.method === "POST" && callMatch) {
+    await readBody(req);
     const call = calls.get(callMatch[1]);
     if (!call) return fail(res, 404, "call_not_found", "chamada não encontrada ou já encerrada");
-    if (me !== call.operatorId && me !== call.targetId)
-      return fail(res, 403, "not_participant", "você não participa desta chamada");
     const action = callMatch[2];
+    const isParticipant = call.participants.has(me);
+    // Encerrar: iniciador, operador (participante ou não) ou qualquer
+    // participante da individual. As demais ações são só do
+    // participante (terceiro não fala, não confirma, não sai).
+    if (action === "end") {
+      const canEnd = myRole === "operator" ||
+        (isParticipant && (call.type === "individual" || call.startedBy.id === me));
+      if (!canEnd)
+        return fail(res, 403, isParticipant ? "end_not_allowed" : "not_participant",
+          isParticipant
+            ? "só quem iniciou a chamada em grupo (ou a central) encerra para todos; use /leave para sair"
+            : "você não participa desta chamada");
+      const reason = call.legacyPrivate
+        ? (me === call.operatorId ? "operator-ended" : "target-ended")
+        : myRole === "operator" && call.startedBy.id !== me
+          ? "ended-by-operator"
+          : call.startedBy.id === me ? "ended-by-starter" : "ended-by-participant";
+      endCall(call, reason);
+      return send(res, 200, { ok: true });
+    }
+    if (!isParticipant)
+      return fail(res, 403, "not_participant", "você não participa desta chamada");
 
+    if (action === "leave") {
+      const { ended } = leaveCall(call, me, "left");
+      return send(res, 200, { ok: true, ended,
+        call: ended ? null : callSummary(call) });
+    }
     if (action === "delivered") {
-      if (me !== call.targetId)
-        return fail(res, 403, "target_only", "só o colaborador confirma a entrega");
+      // Confirmação de entrega: quem recebeu a chamada (não quem
+      // iniciou; no legado, só o colaborador-alvo, como antes).
+      if (call.legacyPrivate ? me !== call.targetId : me === call.startedBy.id)
+        return fail(res, 403, "target_only", "só quem recebeu a chamada confirma a entrega");
       if (!call.deliveredAt) {
         call.deliveredAt = new Date().toISOString();
         store.updateCallLog(call.id, { deliveredAt: call.deliveredAt });
-        pushEvent("private-call-delivered", { call: callSummary(call) }, { to: call.operatorId });
+        if (call.legacyPrivate)
+          pushEvent("private-call-delivered", { call: callSummary(call) },
+            { to: call.operatorId });
+        pushCallEvent("call-updated", call);
       }
       touchCall(call);
       return send(res, 200, { ok: true, call: callSummary(call) });
     }
-    if (action === "end") {
-      endCall(call, me === call.operatorId ? "operator-ended" : "target-ended");
-      return send(res, 200, { ok: true });
-    }
-    // PTT dentro do privado: floor próprio da chamada. A central tem
-    // prioridade: se o colaborador estiver respondendo, o operador toma
-    // o floor ao apertar; o colaborador só fala com o floor livre.
+    // Floor da sessão: um por vez, operador preempta. scope = tipo
+    // da sessão (group|individual); na legada, "private" (contrato
+    // antigo preservado).
+    const scope = call.legacyPrivate ? "private" : call.type;
     if (action === "ptt/start") {
-      if (!liveEnabled())
-        return send(res, 200, { granted: false, scope: "private", callId: call.id,
-          speaker: call.speaker, code: "live_disabled",
+      if (!callsEnabled())
+        return send(res, 200, { granted: false, scope, callId: call.id,
+          speaker: call.speaker, code: "calls_disabled",
           communicationMode: communicationMode() });
-      const granted = grantPrivateFloor(call, me);
-      return send(res, 200, { granted, scope: "private", callId: call.id, speaker: call.speaker });
+      const granted = grantCallFloor(call, me);
+      return send(res, 200, { granted, scope, callId: call.id, speaker: call.speaker });
     }
     if (action === "ptt/stop") {
-      releasePrivateFloor(call, me);
-      return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
+      releaseCallFloor(call, me);
+      return send(res, 200, { granted: false, scope, callId: call.id, speaker: call.speaker });
     }
   }
 
@@ -1287,7 +1704,13 @@ const server = http.createServer(async (req, res) => {
       });
       return res.end("\uFEFF" + audit.auditToCsv(transmissions)); // BOM p/ Excel
     }
-    return send(res, 200, { total, recordingEnabled: audit.recordingEnabled(), transmissions });
+    // callLog: sessões de chamada (grupo/individual/privada legada)
+    // com quem iniciou, tipo, participantes e duração — sem áudio,
+    // sem segredos. Transmissões dentro da chamada têm scope
+    // group/individual (legada: private) e callId.
+    const callLog = (store.load().callLog || []).slice(-100).reverse();
+    return send(res, 200, { total, recordingEnabled: audit.recordingEnabled(),
+      transmissions, callLog });
   }
 
   // Download da gravação de uma transmissão (só operador, só se
@@ -1316,25 +1739,27 @@ const server = http.createServer(async (req, res) => {
     return res.end(audio);
   }
 
-  // Apertar / soltar o botão de falar. Se estiver em chamada privada,
-  // o mesmo botão responde dentro do privado (floor da chamada);
-  // senão, é o floor do canal geral, como antes.
+  // Apertar / soltar o botão de falar. Se estiver em chamada (grupo,
+  // individual ou privada legada), o mesmo botão fala dentro da
+  // sessão (floor da chamada — vale no modo message); senão, é o
+  // floor do canal geral, como antes.
   if (route === "POST /api/v1/ptt/start" || route === "POST /api/v1/ptt/stop") {
     const call = currentCallOf(me);
     if (call) {
+      const scope = call.legacyPrivate ? "private" : call.type;
       if (route === "POST /api/v1/ptt/start") {
-        if (!liveEnabled())
-          return send(res, 200, { granted: false, scope: "private", callId: call.id,
-            speaker: call.speaker, code: "live_disabled",
+        if (!callsEnabled())
+          return send(res, 200, { granted: false, scope, callId: call.id,
+            speaker: call.speaker, code: "calls_disabled",
             communicationMode: communicationMode() });
-        const granted = grantPrivateFloor(call, me);
-        return send(res, 200, { granted, scope: "private", callId: call.id, speaker: call.speaker });
+        const granted = grantCallFloor(call, me);
+        return send(res, 200, { granted, scope, callId: call.id, speaker: call.speaker });
       }
-      releasePrivateFloor(call, me);
-      return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
+      releaseCallFloor(call, me);
+      return send(res, 200, { granted: false, scope, callId: call.id, speaker: call.speaker });
     }
     if (route === "POST /api/v1/ptt/start") {
-      // Modo message: floor nunca é concedido (granted:false mantém o
+      // Modo message: floor geral nunca é concedido (granted:false mantém o
       // contrato que clientes antigos já entendem; code explica).
       if (!liveEnabled())
         return send(res, 200, { granted: false, scope: "general", speaker,
@@ -1360,9 +1785,10 @@ const server = http.createServer(async (req, res) => {
 
 // Canal de áudio: upgrade WebSocket em GET /api/v1/audio (WSS quando
 // atrás de HTTPS, ex.: Render). Autenticação é a primeira mensagem
-// do canal — token em URL é recusado de propósito. No modo message o
-// upgrade é recusado com 403 + JSON claro (live_disabled): o cliente
-// deve ler o /config e nem tentar abrir o canal.
+// do canal — token em URL é recusado de propósito. O upgrade é
+// permitido quando há canal: voz geral ao vivo (live/hybrid) OU
+// chamadas ligadas (qualquer modo, inclusive message — o relay só
+// entrega dentro de sessão ativa). Sem canal, 403 + JSON claro.
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname !== "/api/v1/audio" || url.searchParams.has("token")) {
@@ -1370,15 +1796,15 @@ server.on("upgrade", (req, socket, head) => {
     socket.destroy();
     return;
   }
-  if (!liveEnabled()) {
+  if (!audioChannelEnabled()) {
     const body = JSON.stringify({ error: { code: "live_disabled",
-      message: "voz ao vivo desativada: servidor no modo mensagem de voz " +
-        "(SENTINELA_MODE=message); leia GET /api/v1/config",
+      message: "canal de áudio desativado: modo mensagem sem chamadas " +
+        "(SENTINELA_MODE=message e SENTINELA_CALLS=0); leia GET /api/v1/config",
       communicationMode: communicationMode() } });
     socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n" +
       `Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
     socket.destroy();
-    console.log("[audio] upgrade recusado: modo message (live_disabled)");
+    console.log("[audio] upgrade recusado: sem canal de áudio (live_disabled)");
     return;
   }
   const accepted = relay.accept();
@@ -1390,7 +1816,8 @@ if (require.main === module) {
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Sentinela PTT v${VERSION} (API v1, protocolo ${PROTOCOL_VERSION}) rodando na porta ${PORT}`);
     console.log(`Modo de comunicação: ${communicationMode()} ` +
-      (liveEnabled() ? "(voz ao vivo ligada)" : "(mensagens de voz; ao vivo desativado)") +
+      (liveEnabled() ? "(voz geral ao vivo ligada)" : "(mensagens de voz; geral ao vivo desativado)") +
+      `; chamadas em grupo/individual ${callsEnabled() ? "ligadas" : "desligadas (SENTINELA_CALLS=0)"}` +
       " — troque com SENTINELA_MODE=message|live|hybrid");
     console.log(`Neste computador: http://localhost:${PORT}`);
     for (const nets of Object.values(os.networkInterfaces()))

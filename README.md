@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.0.0
+# Sentinela XP 📻 — v1.1.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
@@ -30,11 +30,29 @@ Contrato completo em [`docs/API.md`](docs/API.md).
 
 | modo | comportamento |
 |------|---------------|
-| `message` (**padrão**) | Mensagens de voz gravadas tipo WhatsApp: canal geral e privado central↔colaborador com isolamento no servidor, fila offline (quem entra recebe e ouve em sequência), status entregue/ouvida por destinatário, replay, histórico/auditoria e retenção configurável. Voz ao vivo desativada por configuração. |
+| `message` (**padrão**) | Mensagens de voz gravadas tipo WhatsApp: canal geral e privado central↔colaborador com isolamento no servidor, fila offline (quem entra recebe e ouve em sequência), status entregue/ouvida por destinatário, replay, histórico/auditoria e retenção configurável. Voz geral ao vivo desativada por configuração — mas as **chamadas em grupo/individual funcionam** (ver abaixo). |
 | `live` | Voz ao vivo pelo servidor via WebSocket, PCM 16 kHz mono, frames de 20 ms — sem WebRTC, sem STUN/TURN, funciona em qualquer rede. Logs de diagnóstico por transmissão. |
 | `hybrid` | Os dois ao mesmo tempo. |
 
 Trocar o modo é só mudar a variável de ambiente e reiniciar/redeployar.
+
+## Chamadas em grupo e individual (v1.1.0)
+
+Capacidade **aditiva sobre qualquer modo** — inclusive `message` sem
+central/PIN: qualquer pessoa autenticada inicia **chamada em grupo**
+(todos os presentes entram ouvindo automaticamente; quem entra na sala
+durante a chamada entra ouvindo) ou **chamada individual** com outra
+pessoa da sala (só o par recebe eventos e áudio; terceiro só vê o
+status ocupado). Dentro da chamada, falar é por toque alternado
+(Falar/Parar), um por vez, com prioridade da central quando houver
+operador. O resumo da chamada mostra quem está nela, quem fala e quem
+está **sem áudio pronto** (`audioReady`, confirmado no handshake do
+canal de áudio). Encerrar/sair volta ao modo mensagem. Desligável com
+`SENTINELA_CALLS=0`. A chamada privada antiga da central continua
+funcionando como alias. Contrato completo em `docs/API.md`.
+
+Mãos livres/VOX é foco do cliente Android; no web o falar é por toque
+manual de propósito (microfone só captura transmitindo).
 
 ## O que o backend faz
 
@@ -57,8 +75,9 @@ Trocar o modo é só mudar a variável de ambiente e reiniciar/redeployar.
   aparecem em log.
 - **Cliente web incluído** em `public/`: colaborador e central slim,
   botão de falar proporcional com toque alternado (um toque grava/
-  transmite, o próximo para), tema escuro/compacto, modal de logs 📋 e
-  selo de versão vindo do servidor.
+  transmite, o próximo para), botões de chamada em grupo e individual
+  por pessoa (escondidos se o servidor desligar as chamadas), tema
+  escuro/compacto, modal de logs 📋 e selo de versão vindo do servidor.
 - **Sem banco de dados e sem dependências**: Node.js puro; estado em
   JSON e arquivos em `data/` (defina `SENTINELA_DATA_DIR` se quiser outro
   lugar). Em hospedagem com disco efêmero (ex.: Render free), mensagens
@@ -79,7 +98,7 @@ commite valores reais.
 ## Deploy no Render
 
 O `render.yaml` já vem pronto (serviço `sentinela-xp`, health check em
-`/api/v1/health`, `SENTINELA_MODE=message`). `ROOM_PIN` e
+`/api/v1/health`, `SENTINELA_MODE=message` com chamadas ligadas). `ROOM_PIN` e
 `OPERATOR_PASSWORD` são pedidos no painel (`sync: false`), nunca vão
 para o Git.
 

@@ -10,12 +10,16 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      # Modo de comunicação (v1.0.0): message = mensagens de voz
-      # gravadas (geral + privado) e voz ao vivo desativada;
+      # Modo de comunicação: message = mensagens de voz gravadas
+      # (geral + privado) e voz geral ao vivo desativada;
       # live = só ao vivo; hybrid = os dois. Trocar aqui e redeployar
       # reativa o ao vivo sem mexer nos clientes/APK.
       - key: SENTINELA_MODE
         value: "message"
+      # Chamadas em grupo/individual (v1.1.0): ligadas por padrão em
+      # qualquer modo, inclusive message. SENTINELA_CALLS=0 desliga.
+      # - key: SENTINELA_CALLS
+      #   value: "0"
       # Voz pelo servidor via WebSocket (WSS no HTTPS do Render),
       # usada nos modos live/hybrid. Sem STUN/TURN desde a v1.6.0.
       # PIN de entrada na sala (defina no painel do Render)

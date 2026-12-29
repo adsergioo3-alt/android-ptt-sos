@@ -376,3 +376,39 @@ html[data-theme="dark"] #messageList li { background: #101a2b; border-color: var
 html[data-theme="dark"] #messageList li.unplayed { border-color: #246548; }
 html[data-theme="dark"] #messageList button,
 html[data-theme="dark"] #cancelMessageBtn { background: #202c40; color: var(--ink); }
+
+/* Chamadas em grupo/individual (v1.1.0): mesmo painel compacto. */
+#callPanel {
+  text-align: left; background: var(--surface-soft); border: 1px solid var(--line);
+  border-radius: 19px; padding: 13px 14px; margin: 0 0 12px;
+}
+#groupCallBtn {
+  width: 100%; background: var(--green); color: #fff; padding: 11px;
+  font-size: 15px; font-weight: 850;
+}
+#groupCallBtn:disabled { opacity: .45; }
+#callBox { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+#callText { margin: 0 0 8px; font-size: 15px; font-weight: 800; line-height: 1.4; }
+#callParticipants { list-style: none; padding: 0; margin: 0 0 10px; display: grid; gap: 5px; }
+#callParticipants li {
+  background: #fff; border: 1px solid var(--line); padding: 6px 9px;
+  border-radius: 11px; display: flex; align-items: center; gap: 8px; font-size: 13.5px;
+}
+#callParticipants li.speaking { border-color: #86efac; box-shadow: inset 4px 0 0 var(--green); }
+#callParticipants .badge { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 750; white-space: nowrap; }
+#callParticipants .badge.notReady { color: var(--amber); }
+.callActions { display: flex; gap: 8px; }
+#callTalkBtn { flex: 1; background: var(--blue); color: #fff; padding: 11px; font-size: 15px; font-weight: 850; }
+#callTalkBtn.transmitting { background: var(--red); }
+#callLeaveBtn { background: #e5eaf2; color: var(--ink); padding: 11px 14px; font-size: 14px; font-weight: 800; }
+#callEndBtn { background: var(--red); color: #fff; padding: 11px 14px; font-size: 14px; font-weight: 800; }
+#callHint { margin: 8px 0 0; }
+#users li.group { border-color: #86efac; box-shadow: inset 4px 0 0 var(--green); }
+#users button.callBtn { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+body.operator #callPanel { padding: 8px 10px; margin-bottom: 8px; border-radius: 15px; }
+body.operator #groupCallBtn { padding: 8px; font-size: 13.5px; }
+body.operator #callParticipants li { padding: 4px 7px; font-size: 12.5px; }
+body.operator #callTalkBtn, body.operator #callLeaveBtn, body.operator #callEndBtn { padding: 8px 11px; font-size: 13px; }
+html[data-theme="dark"] #callParticipants li { background: #101a2b; border-color: var(--line); color: var(--ink); }
+html[data-theme="dark"] #callLeaveBtn { background: #202c40; color: var(--ink); }
+html[data-theme="dark"] #users button.callBtn { background: #102b25; color: #70e2b1; border-color: #246548; }
