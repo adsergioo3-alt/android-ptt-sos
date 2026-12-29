@@ -17,9 +17,17 @@ test("getUserMedia só existe dentro de requestMicStream", () => {
   assert.match(app, /async function requestMicStream\(reason\)/);
 });
 
-test("entrada na sala pede permissão e libera o dispositivo em seguida", () => {
-  assert.match(app, /const probe = await requestMicStream\("permissão ao entrar na sala"\)/);
-  assert.match(app, /stopMicStream\(probe,/);
+test("login/entrada NÃO pede microfone (ouvir não precisa dele)", () => {
+  assert.doesNotMatch(app, /permissão ao entrar na sala/);
+  assert.doesNotMatch(app, /const probe = await requestMicStream/);
+  assert.match(app, /NÃO pede microfone no login\/entrada/);
+});
+
+test("falha de microfone vira aviso não bloqueante, sem alert", () => {
+  assert.match(app, /function showMicNotice\(reason, err\)/);
+  assert.match(app, /function isEmbeddedWebView\(\)/);
+  assert.match(app, /CoreWebView2\.PermissionRequested/);
+  assert.doesNotMatch(app, /alert\("Não consegui acessar o microfone/);
 });
 
 test("mic real só é capturado depois do floor concedido", () => {

@@ -1,4 +1,4 @@
-// Cliente web Sentinela XP v1.3.0, com a cara do app Android
+// Cliente web Sentinela XP v1.3.1, com a cara do app Android
 // (login enxuto, sala PTT, mensagens/participantes): modo dirigido pelo
 // servidor (GET /config + snapshot do /join). No modo "message"
 // (padrão) o botão principal grava mensagem de voz por toque
@@ -676,18 +676,62 @@ function stopCapture() {
   if ("onaudioprocess" in node) node.onaudioprocess = null;
 }
 
+// Ambiente embutido (WebView2 no Conecta Hub, Electron, WebView
+// Android): quem decide a permissão do microfone é o programa
+// hospedeiro, não a página. Detecta para orientar certo no aviso.
+function isEmbeddedWebView() {
+  const ua = navigator.userAgent || "";
+  return !!(window.chrome && window.chrome.webview) ||
+    /Electron|WebView|; wv\)/i.test(ua);
+}
+
+function micFailureGuidance(err) {
+  if (!window.isSecureContext)
+    return "a página não está em HTTPS/localhost, então o navegador bloqueia o microfone.";
+  if (isEmbeddedWebView())
+    return "você está num navegador embutido (WebView2/Conecta Hub): o programa " +
+      "hospedeiro precisa liberar o microfone para esta página " +
+      "(CoreWebView2.PermissionRequested concedendo Microphone). " +
+      "Enquanto isso, você continua ouvindo mensagens e chamadas normalmente.";
+  if (err && err.name === "NotFoundError")
+    return "nenhum microfone foi encontrado neste aparelho. Você continua ouvindo normalmente.";
+  return "permite o microfone nas permissões do navegador para poder falar. " +
+    "Enquanto isso, você continua ouvindo mensagens e chamadas normalmente.";
+}
+
+// Aviso de microfone NÃO bloqueante: sem alert() do navegador e sem
+// impedir entrada/escuta. Só falar/gravar precisa do microfone.
+function showMicNotice(reason, err) {
+  const box = $("micNoticeBox");
+  if (!box) return;
+  $("micNoticeText").textContent =
+    `🎙️ Microfone indisponível para ${reason}: ${micFailureGuidance(err)}`;
+  box.hidden = false;
+  logWarn(`Aviso de microfone exibido (${reason}; ambiente ` +
+    `${isEmbeddedWebView() ? "embutido/WebView" : "navegador"}).`);
+}
+function hideMicNotice() {
+  const box = $("micNoticeBox");
+  if (box) box.hidden = true;
+}
+
 async function requestMicStream(reason) {
   logInfo(`Microfone: capturando (${reason})…`);
   try {
+    if (!navigator.mediaDevices || !("getUserMedia" in navigator.mediaDevices))
+      throw Object.assign(new Error("getUserMedia indisponível"),
+        { name: "NotSupportedError" });
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
     const track = stream.getAudioTracks()[0];
+    hideMicNotice();
     logInfo(`Microfone capturado (${reason}; track ${track?.readyState}, muted=${track?.muted}).`);
     return stream;
   } catch (err) {
     logError(`getUserMedia falhou — microfone negado (${reason}; ${err.name}): ` +
-      `permissão recusada ou página sem HTTPS/localhost.`);
+      micFailureGuidance(err));
+    showMicNotice(reason, err);
     return null;
   }
 }
@@ -762,7 +806,7 @@ async function setMic(on) {
       transmitting = false;
       updatePttUi(false);
       $("status").textContent =
-        "⚠️ Microfone negado ou indisponível — verifique a permissão do navegador.";
+        "⚠️ Microfone indisponível para falar — você continua ouvindo. Veja o aviso acima.";
       return false;
     }
     micStream = stream;
@@ -1523,16 +1567,21 @@ async function toggleRecording() {
     : selectedMessageDestination();
   if (dest.scope === "private" && !dest.to)
     return alert("Informe o nome do colaborador (pode estar offline).");
-  if (!window.MediaRecorder)
-    return alert("Este navegador não suporta gravação de áudio (MediaRecorder). Use Chrome/Edge/Firefox atual, em localhost ou HTTPS.");
+  if (!window.MediaRecorder) {
+    showMicNotice("gravar mensagem", { name: "NotSupportedError" });
+    setRecordStatus("Gravação indisponível neste navegador/embutido; você continua ouvindo.");
+    return;
+  }
   // Microfone real só durante a gravação, em stream próprio: nada é
   // enviado ao canal de áudio, então ninguém na sala ouve a gravação
   // ao vivo. Ao parar/cancelar, libera.
   recordStarting = true;
   recordStream = await requestMicStream("gravação de mensagem de voz");
   recordStarting = false;
-  if (!recordStream)
-    return alert("Não consegui acessar o microfone para gravar. Verifique a permissão do navegador.");
+  if (!recordStream) {
+    setRecordStatus("Microfone indisponível para gravar; você continua ouvindo.");
+    return;
+  }
   recordDestination = dest;
   const mime = pickRecorderMime();
   recorder = new MediaRecorder(recordStream, mime ? { mimeType: mime } : undefined);
@@ -2031,20 +2080,20 @@ $("leaveBtn").onclick = async () => {
   refreshJoinForm();
 };
 
+$("micNoticeCloseBtn").onclick = hideMicNotice;
+
 $("joinBtn").onclick = async () => {
   const name = $("name").value.trim();
   if (!name) return alert("Digite seu nome.");
   const role = selectedRole();
   if (!(await configReady)) await loadConfig().catch(() => {});
   logInfo(`Entrando na sala como ${name} (${role === "operator" ? "central" : "colaborador"})…`);
-  // Pede a permissão do microfone já na entrada (para o primeiro PTT
-  // não travar no prompt), mas LIBERA o dispositivo em seguida: fora
-  // da transmissão a página não segura o microfone e outros apps
-  // conseguem usá-lo.
-  const probe = await requestMicStream("permissão ao entrar na sala");
-  if (!probe)
-    return alert("Não consegui acessar o microfone. Use localhost ou HTTPS e permita o microfone.");
-  stopMicStream(probe, "permissão concedida; só captura ao transmitir");
+  // NÃO pede microfone no login/entrada: ouvir mensagens e chamadas
+  // não precisa dele (importante em WebView2/Conecta Hub, onde o
+  // hospedeiro pode negar). A captura só acontece ao tocar para
+  // falar/gravar ou ligar mãos livres; se falhar, vira aviso não
+  // bloqueante e a pessoa continua na sala ouvindo.
+  hideMicNotice();
   setMic(false);
   beep([440]); // desbloqueia o áudio do navegador já no clique de entrar
 
@@ -2089,7 +2138,7 @@ async function startHandsFree() {
     return;
   }
   const stream = await requestMicStream("mãos livres (VOX)");
-  if (!stream) return alert("Não consegui acessar o microfone p/ mãos livres.");
+  if (!stream) return; // aviso não bloqueante já exibido
   const ctx = ensureAudioCtx();
   const source = ctx.createMediaStreamSource(stream);
   voxAnalyser = ctx.createAnalyser();

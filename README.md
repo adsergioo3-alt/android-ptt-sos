@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.3.0
+# Sentinela XP 📻 — v1.3.1
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
@@ -140,3 +140,52 @@ A versão visível (selo no layout, `/health`, `/config`) vem de
 `package.json`, fonte única. Regra do projeto: correção = patch,
 recurso novo = minor, quebra de contrato = major — e toda mudança
 entregue sobe a versão no layout.
+
+## Web dentro do Conecta Hub (WebView2/C#): liberar o microfone
+
+A página **não pede microfone no login**: entrar e ouvir mensagens/
+chamadas funciona sem ele. O microfone só é capturado ao tocar para
+falar/gravar ou ligar mãos livres. Se o programa hospedeiro negar,
+a página mostra um aviso não bloqueante e a pessoa continua ouvindo.
+
+Para a central conseguir **falar** dentro do WebView2, o Conecta Hub
+precisa conceder a permissão de microfone para a origem do Sentinela.
+Cole no C# logo após `EnsureCoreWebView2Async` (ajuste o nome do
+controle `webView` e, se quiser, restrinja à sua origem):
+
+```csharp
+// Sentinela XP no WebView2: libera microfone (e câmera, se um dia
+// precisar) só para a origem do rádio. Sem isto, getUserMedia é
+// negado pelo hospedeiro mesmo com HTTPS.
+webView.CoreWebView2.PermissionRequested += (sender, e) =>
+{
+    var uri = new Uri(e.Uri);
+    bool origemSentinela =
+        uri.Host.Equals("sentinela-xp.onrender.com",
+            StringComparison.OrdinalIgnoreCase);
+
+    if (origemSentinela &&
+        (e.PermissionKind == CoreWebView2PermissionKind.Microphone ||
+         e.PermissionKind == CoreWebView2PermissionKind.Camera))
+    {
+        e.State = CoreWebView2PermissionState.Allow;
+        e.Handled = true; // não mostra prompt do WebView2
+    }
+};
+
+// Recomendado p/ rádio: não suspender a página em segundo plano e
+// permitir autoplay do áudio recebido (mensagens/chamadas tocam
+// sozinhas). Requer Microsoft.Web.WebView2 recente.
+webView.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
+```
+
+Observações:
+
+- Também é preciso o Windows permitir o microfone para aplicativos
+  da área de trabalho (Configurações → Privacidade → Microfone) e
+  haver um microfone/headset conectado.
+- Se mesmo assim negar, confira nos Logs da página (botão 📋) a
+  linha `getUserMedia falhou` — ela diz se foi ambiente embutido,
+  falta de HTTPS ou nenhum dispositivo.
+- Não use `--use-fake-ui-for-media-stream` em produção: ele aprova
+  tudo para qualquer site aberto no mesmo WebView2.

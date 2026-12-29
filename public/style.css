@@ -1,4 +1,4 @@
-/* Sentinela XP web v1.3.0 — mesma cara do app Android: fundo
+/* Sentinela XP web v1.3.1 — mesma cara do app Android: fundo
    azul-marinho escuro, laranja destaque, verde livre/online, azul
    no botão PTT, cartões arredondados, tipografia forte e limpa. */
 :root {
@@ -139,14 +139,16 @@ html[data-theme="light"] .speakerBanner.active { color: #92400e; }
 html[data-theme="light"] .speakerBanner.mine { color: #b91c1c; }
 #status { margin: 9px 2px 0; font-size: 14px; font-weight: 700; color: var(--muted); line-height: 1.4; }
 
-#privateBox, #voiceBox, #callNoticeBox {
+#privateBox, #voiceBox, #callNoticeBox, #micNoticeBox {
   border-radius: 18px; padding: 13px; margin-bottom: 12px;
 }
 #privateBox { background: rgba(245,158,11,.13); border: 1px solid var(--amber); }
 #voiceBox { background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.45); }
 #callNoticeBox { background: rgba(249,115,22,.13); border: 1.5px solid var(--orange); }
+#micNoticeBox { background: rgba(249,115,22,.13); border: 1.5px solid var(--orange); }
+#micNoticeBox button { background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); padding: 9px 14px; font-size: 14px; font-weight: 850; }
 #callNoticeBox.discreet { background: var(--surface); border-color: var(--line); }
-#privateBox p, #voiceBox p, #callNoticeBox p { margin: 0 0 10px; font-size: 15.5px; font-weight: 850; line-height: 1.4; }
+#privateBox p, #voiceBox p, #callNoticeBox p, #micNoticeBox p { margin: 0 0 10px; font-size: 15.5px; font-weight: 850; line-height: 1.4; }
 #callNoticeActions button { background: var(--orange); color: #fff; padding: 9px 14px; font-size: 14px; font-weight: 850; }
 #callNoticeActions button.secondary { background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); }
 #endCallBtn { background: var(--red); color: #fff; padding: 9px 13px; font-size: 14px; font-weight: 850; }

@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.3.0
+# API do Sentinela XP (v1) — servidor v1.3.1
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -47,7 +47,7 @@ O cliente descobre tudo em **`GET /config`** — e o **`POST /join`
 devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
 
 ```json
-{ "version": "1.3.0",
+{ "version": "1.3.1",
   "protocolVersion": 2,
   "minSupportedProtocolVersion": 1,
   "communicationMode": "message",
@@ -649,7 +649,7 @@ Snapshot completo do modo/features/limites/orientações/negociação
 `OPERATOR_PASSWORD`; não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
-`{ "ok": true, "version": "1.3.0", "protocolVersion": 2,
+`{ "ok": true, "version": "1.3.1", "protocolVersion": 2,
 "communicationMode": "message", "callsEnabled": true }`
 
 ### GET /room — sala, quem está online e quem fala (sem token)
