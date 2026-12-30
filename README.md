@@ -1,9 +1,37 @@
-# Sentinela XP 📻 — v1.8.0
+# Sentinela XP 📻 — v1.10.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
-PTT (v1.8.0) como projeto limpo e independente — o repositório e o
+PTT (v1.10.0) como projeto limpo e independente — o repositório e o
 serviço antigos não foram alterados.
+
+## Novidade v1.10.0 — Portaria e Técnica + mensagem individual
+
+- **Dois grupos de canal definidos pelo servidor** no `/config`
+  (`groups`/`channelGroups`, padrão **Portaria** e **Técnica**;
+  trocar com `SENTINELA_GROUPS="id:Rótulo,id2:Rótulo2"`). Sem conta
+  duplicada: na entrada o colaborador escolhe um grupo ou os dois,
+  e a central pode ajustar a participação de qualquer colaborador
+  (online ou conhecido offline) em **Chamadas → Grupos**.
+- **Isolamento total:** mensagem geral, quase-ao-vivo, PTT ao vivo
+  e chamada de canal da Portaria só chegam a quem é da Portaria;
+  idem Técnica. Quem está nos dois ouve os dois, com indicação do
+  grupo e **bipe diferente por grupo** (Portaria 880 Hz ×1;
+  Técnica 1320 Hz ×2, anunciados no `/config`).
+- Seletor discreto sob o **FALAR GERAL**: colaborador dos dois
+  grupos fala para um por vez; central escolhe Portaria, Técnica
+  ou **Ambos** (aviso geral), além de privado e mensagem
+  individual com qualquer um. Central enxerga todos.
+- **Chamada em grupo respeita o grupo** (**Chamar Portaria/
+  Técnica**); chamada mista continua possível marcando pessoas dos
+  dois lados. Áudio perdido continua sem tocar automático e o
+  recado da central está preservado.
+- Junto vai a **mensagem individual** da v1.9.0 (abaixo): central
+  envia só para um colaborador e só liga se necessário; o
+  colaborador responde para a central pelo mesmo caminho.
+- Web e Android com o mesmo comportamento e tela principal simples
+  (**FALAR GERAL + CHAMADAS**). Contrato em `docs/API.md`
+  ("Grupos Portaria/Técnica").
 
 ## Novidade v1.8.0 — Áudio perdido não toca sozinho
 
@@ -356,3 +384,6 @@ Observações:
 > sondagem continua (para disparar o `PermissionRequested`), mas
 > negar não bloqueia mais a entrada; e o trecho C# acima deve liberar
 > a nova origem.
+## Novidade v1.9.0 — Mensagem individual sem ligar
+
+Na tela **Chamadas**, cada contato central↔colaborador tem **Mensagem** discreta ao lado de **Ligar**: a central grava/envia só para aquela pessoa (quase-ao-vivo se online e livre; offline/ocupada não toca automático e fica na lista), e o colaborador responde para a central pelo mesmo caminho. **Recado** continua discreto para a central, sem lista duplicada. A tela principal segue **FALAR GERAL + CHAMADAS**.

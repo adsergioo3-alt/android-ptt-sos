@@ -144,7 +144,7 @@ const pcmFrame = () => {
 
 test("config v1.3.0: features/guidance novas e busy sem revelar participantes", async () => {
   const { json } = await call("/config");
-  assert.equal(json.version, "1.8.0");
+  assert.equal(json.version, "1.10.0");
   assert.equal(json.protocolVersion, 2);
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])

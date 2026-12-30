@@ -51,9 +51,9 @@ test("botão principal grava por toque alternado no modo message", () => {
 });
 
 test("destino: geral, central ou colaborador; durationSec no envio", () => {
-  assert.match(app, /return \{ scope: "general", to: null, label: "todos" \};/);
+  assert.match(app, /return \{ scope: "general", to: null, groups,/);
   assert.match(app, /return \{ scope: "private", to: "operator", label: "Central" \};/);
-  assert.match(app, /scope=general&durationSec=/);
+  assert.match(app, /scope=general&groups=/);
   assert.match(app, /to=\$\{encodeURIComponent\(dest\.to\)\}&durationSec=/);
 });
 

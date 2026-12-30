@@ -75,14 +75,16 @@ function updateCallLog(id, patch) {
 // central já enviou mensagem). Sem contas nem senhas: serve para a
 // central enviar mensagem de voz para quem está offline pelo nome.
 // A identidade continua sendo nome + PIN compartilhado da sala.
-function upsertKnownName(name, normalized, seenAt) {
+function upsertKnownName(name, normalized, seenAt, groups) {
   const state = load();
   const entry = state.knownNames.find((k) => k.normalized === normalized);
   if (entry) {
     entry.name = name;
     if (seenAt) entry.lastSeen = seenAt;
+    if (Array.isArray(groups)) entry.groups = [...groups];
   } else {
-    state.knownNames.push({ name, normalized, lastSeen: seenAt || null });
+    state.knownNames.push({ name, normalized, lastSeen: seenAt || null,
+      ...(Array.isArray(groups) ? { groups: [...groups] } : {}) });
     if (state.knownNames.length > KNOWN_NAME_LIMIT)
       state.knownNames = state.knownNames.slice(-KNOWN_NAME_LIMIT);
   }
@@ -92,6 +94,9 @@ function upsertKnownName(name, normalized, seenAt) {
 
 function listKnownNames() {
   return load().knownNames;
+}
+function setKnownNameGroups(name, normalized, groups) {
+  return upsertKnownName(name, normalized, null, groups);
 }
 
 // ----- mensagens de voz (metadados; áudio em MESSAGES_DIR) -----
@@ -145,7 +150,7 @@ function purgeMessages(cutoffMs) {
 
 module.exports = {
   load, save, upsertUser, appendCallLog, updateCallLog,
-  upsertKnownName, listKnownNames,
+  upsertKnownName, listKnownNames, setKnownNameGroups,
   addMessage, getMessage, listMessages, updateMessage, purgeMessages,
   DATA_DIR, MESSAGES_DIR,
 };

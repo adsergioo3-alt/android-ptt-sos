@@ -23,6 +23,10 @@
           <span class="roleTitle">Central</span></label>
       </div>
       <input id="name" type="text" placeholder="Seu nome" maxlength="30" autocomplete="name">
+      <fieldset id="joinGroups" class="joinGroups">
+        <legend>Seu grupo</legend>
+        <div id="joinGroupOptions" class="groupOptions"></div>
+      </fieldset>
       <input id="pin" type="password" inputmode="numeric" placeholder="PIN da sala" maxlength="12" hidden>
       <input id="operatorPassword" type="password" placeholder="Senha da central" maxlength="64" hidden>
       <p id="operatorNote" class="hint" hidden>A central não está disponível neste servidor.</p>
@@ -56,12 +60,14 @@
           <span class="pttIcon" aria-hidden="true">🎙️</span>
           <span class="pttText">
             <span id="pttLabel">FALAR GERAL</span>
-            <span id="pttSub">recado geral para todos · toque para gravar</span>
+            <span id="pttSub">para todos · toque para gravar</span>
           </span>
         </button>
         <button id="cancelMessageBtn" type="button" hidden>Cancelar gravação</button>
       </section>
 
+      <div id="speakGroupSelector" class="speakGroupSelector"
+          role="radiogroup" aria-label="Falar para o grupo"></div>
       <!-- No máximo 3 ações secundárias visíveis. -->
       <nav class="secondaryActions" aria-label="Ações">
         <button id="callsBtn" type="button" aria-expanded="false">CHAMADAS</button>
@@ -115,7 +121,7 @@
       </div>
 
       <!-- Tela EXCLUSIVA de chamadas: só voltar, grupo e cards
-           pequenos com Ligar. Sem mensagens nem outros blocos. -->
+           pequenos com Ligar, Mensagem discreta e Recado p/ central. -->
       <section id="participantsPanel" class="callsScreen" hidden
           aria-label="Chamadas">
         <div class="callsHeader">
@@ -124,6 +130,7 @@
         </div>
         <div class="callsGroupBar">
           <p class="hint" id="groupSelectHint">Marque para chamar em grupo.</p>
+          <span id="channelCallBtns" class="channelCallBtns"></span>
           <button id="groupCallBtn" type="button" disabled>Chamar grupo</button>
         </div>
         <ul id="users"></ul>

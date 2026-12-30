@@ -127,6 +127,9 @@ class NearLiveManager {
       recipientNormalized: resolved.recipientNormalized ?? null,
       recipientRole: resolved.recipientRole ?? null,
       recipientKeys: resolved.recipientKeys ?? null,
+      channelGroups: resolved.channelGroups || [],
+      channelGroupLabels: resolved.channelGroupLabels || [],
+      beep: resolved.beep || null,
       recipients: resolved.recipients || [],
       recipientIds: new Set(resolved.recipientIds || []),
       notifiedIds: new Set(), // quem recebeu o near-live-start
@@ -157,6 +160,9 @@ class NearLiveManager {
         from: session.sender.name,
         fromId: session.sender.id,
         scope: session.scope,
+        channelGroups: session.channelGroups,
+        channelGroupLabels: session.channelGroupLabels,
+        beep: session.beep,
         chunkMs, bufferMs,
       });
       if (sent > 0) session.notifiedIds.add(recipientId);

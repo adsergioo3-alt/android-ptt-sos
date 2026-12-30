@@ -1,4 +1,4 @@
-// Cliente web Sentinela XP v1.8.0: sala simples e tela exclusiva de Chamadas;
+// Cliente web Sentinela XP v1.10.0: sala simples e tela exclusiva de Chamadas;
 // única simples p/ painel estreito — estado em palavra simples
 // (Livre/Gravando/Chamando/Ocupado), FALAR retangular no topo, no
 // máximo 3 ações secundárias (Chamar grupo, Participantes e, p/ a
@@ -108,6 +108,124 @@ let fullDuplexMicDesired = false; // individual de 2: mic aberto
 let privateCall = null;   // alias legado: = currentCall quando individual legada
 let privateSpeaker = null;
 let config = {};
+let speakGroups = []; // grupo(s) p/ onde o FALAR GERAL vai
+function channelGroups() {
+  return config.groups || config.channelGroups ||
+    config.clientGuidance?.groups?.list || [
+      { id: "portaria", label: "Portaria", beep: { hz: 880, repeats: 1 } },
+      { id: "tecnica", label: "Técnica", beep: { hz: 1320, repeats: 2 } },
+    ];
+}
+function groupLabel(id) {
+  return channelGroups().find((g) => g.id === id)?.label || id;
+}
+function groupLabels(ids) { return (ids || []).map(groupLabel); }
+function myGroups() {
+  if (me?.role === "operator") return channelGroups().map((g) => g.id);
+  return me?.groups?.length ? me.groups : channelGroups().map((g) => g.id);
+}
+function beepGroup(spec) {
+  const hz = spec?.hz || 880;
+  const repeats = Math.max(1, spec?.repeat || spec?.repeats || 1);
+  beep(Array.from({ length: repeats }, () => hz));
+}
+function renderJoinGroups() {
+  const box = $("joinGroupOptions");
+  if (!box) return;
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem("sentinela-groups") || "[]"); }
+  catch { saved = []; }
+  const checked = new Set([...box.querySelectorAll("input:checked")]
+    .map((i) => i.value).concat(saved));
+  box.innerHTML = "";
+  for (const g of channelGroups()) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox"; input.name = "joinGroup"; input.value = g.id;
+    input.checked = !checked.size || checked.has(g.id);
+    input.onchange = () => {
+      try {
+        localStorage.setItem("sentinela-groups",
+          JSON.stringify(selectedJoinGroups()));
+      } catch {}
+    };
+    label.append(input, document.createTextNode(" " + g.label));
+    box.appendChild(label);
+  }
+  $("joinGroups").hidden = selectedRole() === "operator";
+}
+function selectedJoinGroups() {
+  return [...document.querySelectorAll('input[name="joinGroup"]:checked')]
+    .map((i) => i.value);
+}
+function renderSpeakGroupSelector() {
+  const box = $("speakGroupSelector");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!me) { box.hidden = true; return; }
+  const mine = myGroups();
+  if (!speakGroups.length || speakGroups.some((g) => !mine.includes(g)))
+    speakGroups = me.role === "operator" ? [...mine] : [mine[0]];
+  const options = mine.map((id) => ({ id, label: groupLabel(id),
+    groups: [id] }));
+  if (me.role === "operator" && mine.length > 1)
+    options.push({ id: "ambos", label: "Ambos", groups: [...mine] });
+  box.hidden = options.length < 2;
+  for (const opt of options) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = opt.label;
+    const active = JSON.stringify(speakGroups) === JSON.stringify(opt.groups);
+    btn.className = active ? "groupSel active" : "groupSel";
+    btn.setAttribute("aria-pressed", String(active));
+    btn.onclick = () => {
+      speakGroups = [...opt.groups];
+      renderSpeakGroupSelector();
+      updateDestinationUi();
+      logInfo(`Falar para: ${groupLabels(speakGroups).join(" + ")}.`);
+    };
+    box.appendChild(btn);
+  }
+  renderChannelCallButtons();
+}
+function renderChannelCallButtons() {
+  const box = $("channelCallBtns");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!me) return;
+  for (const id of myGroups()) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "channelCallBtn";
+    btn.textContent = "Chamar " + groupLabel(id);
+    btn.disabled = !!currentCall || !!outgoingRing || !!incomingRing;
+    btn.onclick = () => startChannelGroupCall(id);
+    box.appendChild(btn);
+  }
+}
+async function startChannelGroupCall(groupId) {
+  if (!me || currentCall) return;
+  connectAudioSoon();
+  const r = await post("/api/v1/calls/group", { groups: [groupId] });
+  if (r.error) return alert(r.error.message);
+  setParticipantsOpen(false);
+  if (!currentCall || currentCall.id !== r.call.id) showCall(r.call);
+  else { currentCall = r.call; renderCallPanel(); renderUsers(); }
+}
+async function cycleMembership(u) {
+  const all = channelGroups().map((g) => g.id);
+  const current = (u.groups || []).join(",");
+  const options = all.map((id) => [id]);
+  if (all.length > 1) options.push(all);
+  const idx = options.findIndex((o) => o.join(",") === current);
+  const next = options[(idx + 1) % options.length];
+  const r = await post("/api/v1/groups/membership",
+    { name: u.name, groups: next });
+  if (r.error) return alert(r.error.message);
+  setStatus(`${u.name} agora é: ${groupLabels(next).join(" + ")}.`);
+  refreshKnownNames();
+  renderUsers();
+}
 let messageRecording = false; // gravando mensagem (botão principal no modo message)
 let recadoTarget = null;      // { name } — próximo envio da central é recado ao entrar
 let roomEnteredAt = 0; // defesa: normal anterior à entrada é perdida
@@ -335,6 +453,26 @@ function isBusyUser(u) {
   return !!(u.busy || u.status === "private" || u.status === "group");
 }
 
+function canIndividualMessage(u) {
+  return !!me && u.id !== me.userId &&
+    ((me.role === "operator" && u.role === "collaborator") ||
+     (me.role === "collaborator" && u.role === "operator"));
+}
+function armIndividualMessage(u) {
+  if (!canIndividualMessage(u)) return;
+  clearRecadoMode();
+  if (me.role === "operator") $("messageTo").value = u.name;
+  selectMessageDestination("private");
+  setParticipantsOpen(false);
+  setRecordStatus("");
+  setStatus(`Mensagem individual para ${u.name}: toque em FALAR e grave.`);
+  logInfo(`Mensagem individual armada para ${u.name}.`);
+  updateMessageButton();
+}
+function armRecadoFromCalls(u) {
+  if (me?.role !== "operator" || u.role !== "collaborator") return;
+  armRecado(u.name);
+}
 function renderUsers() {
   updateSpeakerBanner();
   if (me) renderCallPanel();
@@ -345,7 +483,9 @@ function renderUsers() {
   const onlineKeys = new Set([...users.values()].map(identityKeyOf));
   const offlineContacts = (me.role === "operator" ? knownContacts : [])
     .filter((n) => n?.name && !onlineKeys.has(identityKeyOf({ name: n.name, role: "collaborator" })))
-    .map((n) => ({ id: "offline:" + n.name, name: n.name, role: "collaborator", offline: true }));
+    .map((n) => ({ id: "offline:" + n.name, name: n.name,
+      role: "collaborator", offline: true, groups: n.groups,
+      groupLabels: n.groupLabels }));
   const contacts = [...users.values(), ...offlineContacts];
   for (const id of [...groupChecked])
     if (!users.has(id) || id === me.userId || currentCall) groupChecked.delete(id);
@@ -382,18 +522,47 @@ function renderUsers() {
       (u.role === "operator" ? " · Central" : "");
     const statusEl = document.createElement("span");
     statusEl.className = "userStatus";
-    statusEl.textContent = u.offline ? "Fora da sala"
+    const groupText = u.role === "collaborator" &&
+        (u.groupLabels?.length || u.groups?.length)
+      ? " · " + (u.groupLabels || groupLabels(u.groups)).join(" + ") : "";
+    statusEl.textContent = (u.offline ? "Fora da sala"
       : speaking ? "Falando"
       : inMyCall ? "Na chamada"
       : busy ? "Ocupado"
-      : "Livre";
+      : "Livre") + groupText;
     main.append(nameRow, document.createElement("br"), statusEl);
     li.appendChild(main);
     const actions = document.createElement("span");
     actions.className = "userActions";
-    // Card pequeno, só Ligar. Mensagem/recado não moram no card:
-    // mensagem fica na sala e recado é oferecido no fluxo
-    // (ocupado/recusa/sem resposta).
+    // Card pequeno: Ligar + Mensagem discreta (central<->colaborador)
+    // e Recado discreto só p/ a central. Sem lista duplicada.
+    if (canIndividualMessage(u) && !inMyCall) {
+      const msgBtn = document.createElement("button");
+      msgBtn.className = "messageBtn";
+      msgBtn.textContent = "Mensagem";
+      msgBtn.disabled = !!currentCall || !!outgoingRing || !!incomingRing;
+      msgBtn.title = "Mensagem individual para " + u.name;
+      msgBtn.onclick = () => armIndividualMessage(u);
+      actions.appendChild(msgBtn);
+      if (me.role === "operator") {
+        const recadoBtn = document.createElement("button");
+        recadoBtn.className = "recadoBtn";
+        recadoBtn.textContent = "Recado";
+        recadoBtn.disabled = !!currentCall || !!outgoingRing || !!incomingRing;
+        recadoBtn.title = "Recado para quando " + u.name + " entrar";
+        recadoBtn.onclick = () => armRecadoFromCalls(u);
+        actions.appendChild(recadoBtn);
+      }
+    }
+    if (me.role === "operator" && u.role === "collaborator") {
+      const gBtn = document.createElement("button");
+      gBtn.className = "groupsBtn";
+      gBtn.textContent = "Grupos";
+      gBtn.title = "Ajustar grupo de " + u.name +
+        " (toque para alternar Portaria/Técnica/Ambos)";
+      gBtn.onclick = () => cycleMembership(u);
+      actions.appendChild(gBtn);
+    }
     if (u.id !== me.userId && !inMyCall) {
       const btn = document.createElement("button");
       btn.className = "callBtn" + (busy ? " busyCall" : "");
@@ -858,7 +1027,8 @@ function stopMicStream(stream, reason) {
 function destinationLabel() {
   const dest = selectedMessageDestination();
   if (dest.recado) return `recado para ${dest.label}`;
-  return dest.scope === "general" ? "todos" : dest.label;
+  return dest.scope === "general"
+    ? groupLabels(dest.groups || speakGroups).join(" + ") : dest.label;
 }
 // Botão principal no modo message: gravar por toque alternado.
 function updateMessageButton() {
@@ -872,11 +1042,17 @@ function updateMessageButton() {
     : "Toque para gravar mensagem de voz");
   const sec = messageRecording
     ? Math.floor((Date.now() - recordStartedAt) / 1000) : 0;
+  const dest = selectedMessageDestination();
   $("pttLabel").textContent = messageRecording
-    ? `GRAVANDO ${sec}s` : "FALAR GERAL";
+    ? `GRAVANDO ${sec}s`
+    : dest.scope === "private" ? "FALAR" : "FALAR GERAL";
   $("pttSub").textContent = messageRecording
     ? "toque para enviar"
-    : `para ${destinationLabel()} · toque para gravar`;
+    : dest.recado
+      ? `recado para ${dest.label} · toque para gravar`
+      : dest.scope === "private"
+        ? `mensagem individual para ${dest.label} · toque para gravar`
+        : `para ${destinationLabel()} · toque para gravar`;
   $("cancelMessageBtn").hidden = !messageRecording;
   updateSpeakerBanner();
 }
@@ -1223,7 +1399,10 @@ function renderCallPanel() {
   const group = currentCall.type === "group";
   const others = currentCall.participants.filter((u) => u.id !== me.userId);
   $("callText").textContent = group
-    ? `Chamada em grupo · ${currentCall.participants.length} pessoas · toque em FALAR`
+    ? `Chamada em grupo` +
+      (currentCall.channelGroupLabels?.length
+        ? ` (${currentCall.channelGroupLabels.join(" + ")})` : " (mista)") +
+      ` · ${currentCall.participants.length} pessoas · toque em FALAR`
     : isFullDuplexCall()
       ? `Ligação com ${others[0]?.name || "…"} · microfone aberto`
       : `Chamada com ${others[0]?.name || "…"}`;
@@ -1538,7 +1717,8 @@ let voicePlaying = false;
 
 function messageScopeLabel(m) {
   if (m.recado || m.kind === "recado") return "recado";
-  if (m.scope === "general") return "para todos";
+  if (m.scope === "general")
+    return "para " + ((m.channelGroupLabels || []).join(" + ") || "todos");
   if (m.scope === "group") return "para o grupo";
   return m.recipientRole === "operator" ? "para a central" : "privada";
 }
@@ -1677,8 +1857,10 @@ async function playVoiceQueue() {
   $("playVoiceBtn").hidden = true;
   $("voiceText").textContent = (message.recado || message.kind === "recado")
     ? `Recado de ${message.sender.name} — ouvindo…`
-    : `Mensagem de ${message.sender.name} — ouvindo…`;
-  beep();
+    : `Mensagem de ${message.sender.name}` +
+      (message.channelGroupLabels?.length
+        ? ` (${message.channelGroupLabels.join(" + ")})` : "") + " — ouvindo…";
+  if (message.beep) beepGroup(message.beep); else beep();
   try {
     const r = await fetch(`/api/v1/messages/${message.id}/audio`, {
       headers: { Authorization: "Bearer " + me.token },
@@ -1774,7 +1956,8 @@ async function refreshMessageList() {
     if (isNew) li.classList.add("unplayed");
     const when = new Date(m.createdAt).toLocaleTimeString("pt-BR",
       { hour: "2-digit", minute: "2-digit" });
-    const dest = m.scope === "general" ? "Para todos"
+    const dest = m.scope === "general"
+      ? "Para " + ((m.channelGroupLabels || []).join(" + ") || "todos")
       : m.scope === "group"
         ? `Para ${(m.recipients || []).map((r) => r.name).join(", ") || "o grupo"}`
       : m.recipientRole === "operator" ? "Para a central"
@@ -1858,7 +2041,12 @@ function selectedMessageDestination() {
     return { scope: "private", to: recadoTarget.name,
       label: recadoTarget.name, recado: true };
   const value = document.querySelector('input[name="messageDest"]:checked')?.value || "general";
-  if (value === "general") return { scope: "general", to: null, label: "todos" };
+  if (value === "general") {
+    const groups = speakGroups.length ? [...speakGroups]
+      : me?.role === "operator" ? myGroups() : [myGroups()[0]];
+    return { scope: "general", to: null, groups,
+      label: groupLabels(groups).join(" + ") };
+  }
   if (me?.role === "operator") {
     const to = $("messageTo").value.trim();
     return { scope: "private", to, label: to || "colaborador",
@@ -1970,7 +2158,7 @@ async function toggleRecording() {
     setRecordStatus(dest.recado
       ? `Enviando recado para ${dest.label}…` : `Enviando para ${dest.label}…`);
     const query = dest.scope === "general"
-      ? `scope=general&durationSec=${durationSec.toFixed(1)}`
+      ? `scope=general&groups=${encodeURIComponent((dest.groups || []).join(","))}&durationSec=${durationSec.toFixed(1)}`
       : `to=${encodeURIComponent(dest.to)}&durationSec=${durationSec.toFixed(1)}` +
         (dest.recado ? "&recado=1" : "");
     const r = await fetch(`/api/v1/messages?${query}`, {
@@ -1993,6 +2181,7 @@ async function toggleRecording() {
       ? `Recado deixado para ${dest.label}.`
       : `Mensagem enviada para ${dest.label}.`);
     if (dest.recado) clearRecadoMode(); // recado é só o próximo envio
+    if (dest.scope === "private") selectMessageDestination("general");
     refreshMessageList();
     refreshKnownNames();
   };
@@ -2061,7 +2250,8 @@ async function waitAudioReady(timeoutMs) {
   return audioReady;
 }
 function nearLiveDestination(dest) {
-  if (dest.scope === "general") return { scope: "general" };
+  if (dest.scope === "general")
+    return { scope: "general", groups: dest.groups || speakGroups };
   return { scope: "private", to: dest.to };
 }
 
@@ -2266,6 +2456,7 @@ function handleNearLiveMessage(msg) {
       cleanupNearLiveTx(tx);
       logInfo(`Quase ao vivo enviado para ${label}; virou mensagem no histórico.`);
       setRecordStatus(`✅ Mensagem enviada para ${label}. Status: aguardando ouvir.`);
+      if (tx.dest?.scope === "private") selectMessageDestination("general");
       refreshMessageList();
         return;
     }
@@ -2305,11 +2496,13 @@ function startNearLiveRx(msg) {
     lastRequestAt: 0, giveUpAt: 0, timer: null,
   };
   nearLiveRx.set(msg.txId, rx);
-  beep();
+  if (msg.beep) beepGroup(msg.beep); else beep();
   $("voiceBox").hidden = false;
   $("playVoiceBtn").hidden = true;
   $("voiceText").textContent =
-    `🔊 Quase ao vivo: ${rx.from} está falando…`;
+    `🔊 Quase ao vivo: ${rx.from} está falando` +
+    (msg.channelGroupLabels?.length
+      ? ` (${msg.channelGroupLabels.join(" + ")})` : "") + "…";
   logInfo(`Quase ao vivo: ouvindo ${rx.from} (${rx.scope}, ` +
     `buffer ${rx.bufferMs} ms).`);
   rx.timer = setInterval(() => tickNearLiveRx(rx), 200);
@@ -2534,6 +2727,7 @@ function refreshJoinForm() {
   const role = selectedRole();
   $("operatorPassword").hidden = role !== "operator";
   $("pin").hidden = !(role === "collaborator" && config.pinRequired);
+  if ($("joinGroups")) $("joinGroups").hidden = role === "operator";
   $("joinBtn").textContent = "ENTRAR";
 }
 document.querySelectorAll('input[name="role"]').forEach((r) => (r.onchange = refreshJoinForm));
@@ -2588,6 +2782,7 @@ async function loadConfig() {
         `buffer ${c.capabilities?.nearLive?.bufferMs} ms)` : "desligado"}, ` +
     `gravação ${c.recordingEnabled ? "LIGADA" : "desligada"}.`);
   config = c;
+  renderJoinGroups();
   applyModeUi();
   showVersion(c.version);
   $("serverStatus").classList.remove("offline");
@@ -2637,6 +2832,23 @@ function connectEvents() {
       setUser(ev.user);
       if (before !== ev.user.status)
         logInfo(`Presença: ${ev.user.name} agora está ${STATUS_LABEL[ev.user.status] || ev.user.status}.`);
+      renderUsers();
+    }
+    if (ev.type === "groups-updated") {
+      if (ev.user) setUser(ev.user);
+      if (me && ev.user?.id === me.userId) {
+        me.groups = ev.groups || me.groups;
+        try {
+          localStorage.setItem("sentinela-groups",
+            JSON.stringify(me.groups));
+        } catch {}
+        speakGroups = [myGroups()[0]];
+        renderSpeakGroupSelector();
+        $("meLabel").textContent = `${me.name} · ` +
+          groupLabels(myGroups()).join(" + ");
+        setStatus("Seu grupo agora é: " +
+          groupLabels(myGroups()).join(" + ") + ".");
+      }
       renderUsers();
     }
     if (ev.type === "user-left") {
@@ -2786,7 +2998,11 @@ function connectEvents() {
 function setupSession(joined) {
   roomEnteredAt = Date.now();
   if (joined.config) config = joined.config;
-  me = { userId: joined.user.id, name: joined.user.name, role: joined.user.role, token: joined.token };
+  me = { userId: joined.user.id, name: joined.user.name,
+    role: joined.user.role, token: joined.token,
+    groups: joined.user.groups || [] };
+  speakGroups = me.role === "operator" ? myGroups() : [myGroups()[0]];
+  renderSpeakGroupSelector();
   users.clear();
   setUser(joined.user);
   for (const p of joined.peers) setUser(p);
@@ -2811,7 +3027,8 @@ function setupSession(joined) {
   $("joinBox").hidden = true;
   $("radioBox").hidden = false;
   $("meLabel").textContent =
-    `${me.name} · ${me.role === "operator" ? "Central" : "Colaborador"}`;
+    `${me.name} · ${me.role === "operator" ? "Central"
+      : groupLabels(myGroups()).join(" + ")}`;
   hideCallNotice();
   setParticipantsOpen(false);
   applyModeUi();
@@ -2864,6 +3081,9 @@ $("joinBtn").onclick = async () => {
   if (!name) return alert("Digite seu nome.");
   const role = selectedRole();
   if (!(await configReady)) await loadConfig().catch(() => {});
+  const groups = role === "collaborator" ? selectedJoinGroups() : undefined;
+  if (role === "collaborator" && !groups.length)
+    return alert("Escolha seu grupo: Portaria, Técnica ou os dois.");
   logInfo(`Entrando na sala como ${name} (${role === "operator" ? "central" : "colaborador"})…`);
   // Fluxo antigo que funcionava no WebView2 do Conecta Hub: sondar a
   // permissão do microfone na entrada (dispara o PermissionRequested
@@ -2885,6 +3105,7 @@ $("joinBtn").onclick = async () => {
     pin: $("pin").value.trim(),
     password: $("operatorPassword").value,
     capabilities: { privateCallRing: true },
+    ...(groups ? { groups } : {}),
   };
   const joined = await post("/api/v1/join", joinParams);
   if (joined.error) {
@@ -3049,7 +3270,8 @@ async function startTalk(source = "toque") {
   logInfo(`PTT: toque para falar (${source}); pedindo floor (${scopeLabel})…`);
   let r;
   try {
-    r = await post(floorStartPath());
+    r = await post(floorStartPath(),
+      currentCall ? undefined : { groups: speakGroups });
   } catch (err) {
     if (seq === pttSeq) {
       pttOn = false;

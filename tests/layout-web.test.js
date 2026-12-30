@@ -1,6 +1,6 @@
 // Web v1.7.0: sala simples no painel estreito do Conecta Hub e
-// tela EXCLUSIVA de Chamadas (voltar, grupo e cards pequenos só
-// com Ligar). FALAR retangular grande no topo da sala.
+// tela EXCLUSIVA de Chamadas (voltar, grupo e cards pequenos com
+// Ligar + Mensagem/Recado discretos). FALAR retangular grande no topo da sala.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -56,7 +56,7 @@ test("estados em palavras simples: Livre, Gravando, Chamando, Ocupado", () => {
       '"🎙️ Falando"', "Ocupado —"])
     assert.ok(app.includes(word), word);
   // Participante: Livre/Ocupado/Falando, sem selo nem "áudio pronto".
-  assert.match(app, /: busy \? "Ocupado"\s+: "Livre";/);
+  assert.match(app, /: busy \? "Ocupado"\s+: "Livre"\) \+ groupText;/);
   assert.doesNotMatch(app, /centralSeal|busySeal|freeSeal|msgBadge/);
 });
 
@@ -87,7 +87,7 @@ test("privada tocando: chamando com cancelar, aceitar/recusar com alerta", () =>
   assert.match(app, /Deixar recado/); // recusada/sem resposta oferece recado
 });
 
-test("Chamadas exclusiva: voltar, cards pequenos só com Ligar e grupo discreto", () => {
+test("Chamadas exclusiva: voltar, cards pequenos com Ligar/Mensagem/Recado e grupo discreto", () => {
   assert.equal((html.match(/<ul id="users"><\/ul>/g) || []).length, 1);
   assert.ok(!html.includes("knownNamesList"));
   assert.ok(!html.includes("Recado para quem está fora"));
@@ -106,13 +106,17 @@ test("Chamadas exclusiva: voltar, cards pequenos só com Ligar e grupo discreto"
   assert.match(app, /const offlineContacts/);
   assert.match(app, /onlineKeys\.has\(identityKeyOf/);
   assert.match(app, /"Fora da sala"/);
-  // Card: só Ligar (+ caixinha discreta de grupo), sem Mensagem/Recado.
+  // Card: Ligar + Mensagem discreta central<->colaborador e
+  // Recado discreto só p/ central (+ caixinha de grupo).
   assert.ok(app.includes('btn.textContent = "Ligar"'));
-  assert.ok(!app.includes('textContent = "Mensagem"'));
-  assert.ok(!app.includes('textContent = "Recado"'));
+  assert.ok(app.includes('msgBtn.textContent = "Mensagem"'));
+  assert.ok(app.includes('recadoBtn.textContent = "Recado"'));
+  assert.match(app, /function canIndividualMessage/);
+  assert.match(app, /function armIndividualMessage/);
+  assert.match(app, /mensagem individual para/);
   assert.match(app, /check\.className = "groupCheck"/);
   assert.match(css, /#users li \{[^}]*min-height: 52px/s);
-  assert.match(html, /recado geral para todos/);
+  assert.match(html, /para todos · toque para gravar/);
 });
 
 test("individual full-duplex web: microfone aberto, grupo com PTT", () => {

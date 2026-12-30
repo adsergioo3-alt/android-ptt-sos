@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.8.0
+# API do Sentinela XP (v1) — servidor v1.10.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -1505,3 +1505,49 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
   cleartext só para o endereço do servidor, ou use HTTPS para uso
   real/venda. No navegador, microfone/autoplay exigem `localhost`
   ou **HTTPS** e um primeiro gesto do usuário (o clique em "Entrar").
+## Mensagem individual a partir de Chamadas (v1.9.0)
+
+`features.individualMessage` e `features.privateMessageFromCalls` anunciam a ação **Mensagem** no contato. Ela usa os caminhos privados existentes: gravada `POST /api/v1/messages?to=<nome>` (central→colaborador) ou `?to=operator` (colaborador→central), e quase-ao-vivo `destination:{scope:"private",to}`. O isolamento é do servidor; online e livre ouve quase-ao-vivo, offline/ocupado recebe como áudio perdido sem autoplay. Recado continua `&recado=1`, separado da mensagem normal.
+
+## Grupos Portaria/Técnica (v1.10.0)
+
+Grupos de canal são definidos pelo servidor e anunciados no
+`/config` em `groups`/`channelGroups` (e
+`clientGuidance.groups.list`), com `id`, `label` e `beep`
+(`hz`/`repeat`/`durationMs`). Padrão: `portaria` (Portaria,
+880 Hz ×1) e `tecnica` (Técnica, 1320 Hz ×2); trocar com
+`SENTINELA_GROUPS="id:Rótulo,id2:Rótulo2"`.
+`features.channelGroups`/`features.groups` anunciam o recurso.
+
+- **Entrada:** `POST /join` do colaborador aceita
+  `groups:["portaria"]`, `["tecnica"]` ou os dois. Sem escolha,
+  vale o ajuste salvo pela central; sem ajuste, compatibilidade
+  antiga ouve os dois. Central sempre pertence a todos. Presença,
+  `known-names` e participantes trazem `groups`/`groupLabels`.
+- **Ajuste pela central:** `POST /groups/membership` (só operador)
+  com `{userId|name, groups:[...]}`. Vale na hora se online
+  (evento `groups-updated` + `user-status`) e fica salvo para a
+  próxima entrada se offline. Colaborador não ajusta o próprio.
+- **Mensagem geral:** `POST /messages?scope=general&groups=portaria`
+  (ou `tecnica`, ou `portaria,tecnica` só para a central).
+  Colaborador envia para exatamente um dos seus grupos; sem o
+  parâmetro, central = ambos e colaborador = primeiro grupo dele.
+  A mensagem traz `channelGroups`, `channelGroupLabels` e `beep`;
+  quem não é do grupo não recebe evento, não lista, não baixa e
+  não entra em resumo/pending. Mensagem antiga sem
+  `channelGroups` vale para todos.
+- **Quase-ao-vivo:** `destination:{scope:"general",groups:[...]}`
+  com as mesmas regras; `near-live-start` traz
+  `channelGroups`/`channelGroupLabels`/`beep` e os chunks só vão
+  para membros online e livres (+ central).
+- **PTT ao vivo:** `POST /ptt/start` com `{groups:[...]}`; o relay
+  e o evento `floor` respeitam o canal e trazem o `beep`.
+- **Chamada de grupo:** `POST /calls/group` sem `participantIds`
+  e com `{groups:["portaria"]}` chama só membros livres daquele
+  canal (+ central). Com `participantIds`, é chamada mista de
+  selecionados dos dois lados. O resumo traz
+  `channelGroups`/`channelGroupLabels`/`beep` (mista sem canal =
+  `channelGroups:[]`).
+- Áudio perdido continua sem autoplay; recado e mensagem
+  individual central↔colaborador não mudam.
+

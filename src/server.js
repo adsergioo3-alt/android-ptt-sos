@@ -218,6 +218,95 @@ function messageAutoplayConfig() {
     expiredSummary: true,
   };
 }
+// Grupos/canais (v1.10.0): definidos pelo SERVIDOR (SENTINELA_GROUPS
+// opcional "id:Rótulo,id2:Rótulo2"; padrão Portaria e Técnica).
+// Colaborador pertence a um ou aos dois (escolhe na entrada; a
+// central pode ajustar). Central enxerga/ouve todos. Mensagem geral
+// e chamada de grupo de um canal só chegam a quem é dele; quem está
+// nos dois ouve os dois, com rótulo e bipe diferentes por grupo.
+function channelGroupsConfig() {
+  const raw = String(process.env.SENTINELA_GROUPS || "").trim();
+  const parsed = raw ? raw.split(",").map((part) => {
+    const [idRaw, ...labelParts] = part.split(":");
+    const id = String(idRaw || "").trim().toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "");
+    const label = labelParts.join(":").trim() || id;
+    return id ? { id, label } : null;
+  }).filter(Boolean) : [];
+  const groups = parsed.length ? parsed.slice(0, 8) : [
+    { id: "portaria", label: "Portaria" },
+    { id: "tecnica", label: "Técnica" },
+  ];
+  const seen = new Set();
+  return groups.filter((g) => !seen.has(g.id) && seen.add(g.id))
+    .map((g, i) => ({ ...g,
+      // Bipe diferente por grupo: Portaria grave 1x, Técnica agudo 2x
+      // (o cliente pode usar hz e/ou repetições).
+      beep: { hz: i === 0 ? 880 : 1320 + (i - 1) * 220,
+        repeats: i === 0 ? 1 : 2, durationMs: 140 } }));
+}
+function allGroupIds() { return channelGroupsConfig().map((g) => g.id); }
+function sanitizeGroups(raw) {
+  const all = allGroupIds();
+  const list = Array.isArray(raw) ? raw
+    : typeof raw === "string" ? raw.split(",") : [];
+  const out = [];
+  for (const item of list) {
+    const id = String(item || "").trim().toLowerCase();
+    if (all.includes(id) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+function groupLabels(ids) {
+  const byId = new Map(channelGroupsConfig().map((g) => [g.id, g.label]));
+  return (ids || []).map((id) => byId.get(id) || id);
+}
+function beepForGroups(ids) {
+  const groups = channelGroupsConfig();
+  const first = groups.find((g) => (ids || []).includes(g.id));
+  return first ? { group: first.id, label: first.label, ...first.beep }
+    : { group: null, label: null, hz: 880, repeats: 1, durationMs: 140 };
+}
+function identityGroups(identity) {
+  if (!identity) return [];
+  if (identity.role === "operator") return allGroupIds();
+  const groups = sanitizeGroups(identity.groups);
+  // Legado sem grupos declarados: ouve todos (compatibilidade).
+  return groups.length ? groups : allGroupIds();
+}
+// Resolve para qual(is) grupo(s) uma mensagem/chamada geral vai.
+// Central: um ou ambos. Colaborador: exatamente um dos seus (quem
+// está nos dois escolhe; sem escolha, o primeiro dos seus — cliente
+// novo sempre manda a escolha do seletor).
+function resolveChannelGroups(identity, requested) {
+  const err = (code, message) => ({ error: { code, message } });
+  const mine = identityGroups(identity);
+  const hasRequest = requested !== undefined && requested !== null &&
+    !(typeof requested === "string" && !requested.trim()) &&
+    !(Array.isArray(requested) && !requested.length);
+  if (!hasRequest)
+    return { groups: identity.role === "operator" ? allGroupIds() : [mine[0]] };
+  const wanted = sanitizeGroups(requested);
+  const rawList = Array.isArray(requested) ? requested
+    : String(requested).split(",");
+  if (!wanted.length || wanted.length !==
+      new Set(rawList.map((x) => String(x).trim().toLowerCase())
+        .filter(Boolean)).size)
+    return err("invalid_groups",
+      `groups deve conter só grupos do servidor: ${allGroupIds().join(", ")}`);
+  if (identity.role !== "operator") {
+    if (wanted.length !== 1)
+      return err("invalid_groups",
+        "colaborador fala para um grupo por vez; escolha Portaria ou Técnica");
+    if (!mine.includes(wanted[0]))
+      return err("group_not_allowed",
+        `você não faz parte do grupo ${groupLabels(wanted)[0]}`);
+  }
+  return { groups: wanted };
+}
+function groupsIntersect(a, b) {
+  return (a || []).some((id) => (b || []).includes(id));
+}
 function isFullDuplexCall(call) {
   return !!call && privateCallFullDuplexEnabled() &&
     call.type === "individual" && (call.state || "active") === "active" &&
@@ -323,6 +412,13 @@ function configSnapshot(clientProtocol = null) {
       voiceMessages: true,
       generalMessages: true,
       privateMessages: true,
+      // v1.9.0: mensagem individual central<->colaborador a partir
+      // do contato (ligar só se necessário); recado continua à parte.
+      individualMessage: true,
+      privateMessageFromCalls: true,
+      // v1.10.0: canais Portaria/Técnica com isolamento total.
+      channelGroups: true,
+      groups: true,
       messageReceipts: true,
       messageReplay: true,
       offlineQueue: true,
@@ -372,7 +468,11 @@ function configSnapshot(clientProtocol = null) {
       fullDuplexPrivateCall: privateCallFullDuplexEnabled(),
       missedCallNotice: missedCallNoticeEnabled(),
     },
+    // v1.10.0 (aditivo): grupos definidos pelo servidor.
+    groups: channelGroupsConfig(),
+    channelGroups: channelGroupsConfig(),
     capabilities: {
+      groups: channelGroupsConfig(),
       voiceMessageMaxBytes: voiceMaxBytes(),
       voiceMessageTtlMs: voiceTtlMs(),
       voiceMessageAutoplayTtlMs: voiceAutoplayTtlMs(),
@@ -403,6 +503,19 @@ function configSnapshot(clientProtocol = null) {
         collaborator: ["general", "operator"],
         operator: ["general", "collaborator"],
       },
+      // v1.10.0: escolha na entrada (um ou os dois), seletor
+      // discreto na tela principal; colaborador fala p/ um grupo
+      // por vez, central p/ um ou ambos. Bipe/rótulo por grupo.
+      groups: {
+        list: channelGroupsConfig(),
+        chooseOnJoin: true,
+        collaboratorCanJoinBoth: true,
+        collaboratorSpeaksToOneGroup: true,
+        operatorSpeaksToOneOrAll: true,
+        operatorCanAdjustMembership: true,
+        isolation: true,
+        beepPerGroup: true,
+      },
       // Mensagens atrasadas/recado: o cliente NÃO toca fila velha
       // (o servidor já filtra pendingMessages), mostra o resumo de
       // expiradas e destaca o recado da central ao entrar.
@@ -415,6 +528,10 @@ function configSnapshot(clientProtocol = null) {
         missedMessageAutoplay: messageAutoplay.missedMessageAutoplay,
         autoplayMissedMessages: messageAutoplay.missedMessageAutoplay,
         unreadSummary: true,
+        individualMessage: true,
+        privateMessageFromCalls: true,
+        individualMessageScope: "operator-collaborator",
+        channelGroups: channelGroupsConfig().map((g) => g.id),
       },
       // Chamadas: entrar ouvindo automaticamente ao receber
       // call-started (abrir o WS de áudio e confirmar prontidão) e
@@ -589,6 +706,9 @@ function identityOf(userId) {
   if (!p) return null;
   const normalized = normalizeName(p.name);
   return { id: userId, name: p.name, role: p.role, normalized,
+    groups: p.role === "operator" ? allGroupIds()
+      : (sanitizeGroups(p.groups).length ? sanitizeGroups(p.groups)
+        : allGroupIds()),
     key: identityKey(p.role, normalized) };
 }
 
@@ -604,6 +724,7 @@ function normalizeMessage(m) {
     name: m.sender?.name || "Central",
     role: m.sender?.role || "operator",
     normalized: m.sender?.normalized || normalizeName(m.sender?.name || "Central"),
+    groups: sanitizeGroups(m.sender?.groups),
   };
   // kind: "message" (normal, com validade de autoplay), "recado"
   // (recado ao entrar da central: privado p/ colaborador nomeado,
@@ -650,6 +771,17 @@ function normalizeMessage(m) {
     // vivo. nearLiveTxId deixa o cliente suprimir o autoplay
     // duplicado de quem já ouviu os pedaços.
     recipientKeys, recipients,
+    // v1.10.0: canal(is) da mensagem geral. Legada sem campo =
+    // todos os grupos (como era antes dos canais).
+    channelGroups: scope === "general"
+      ? (sanitizeGroups(m.channelGroups).length
+        ? sanitizeGroups(m.channelGroups) : allGroupIds()) : [],
+    channelGroupLabels: scope === "general"
+      ? groupLabels(sanitizeGroups(m.channelGroups).length
+        ? sanitizeGroups(m.channelGroups) : allGroupIds()) : [],
+    beep: scope === "general" ? beepForGroups(
+      sanitizeGroups(m.channelGroups).length
+        ? sanitizeGroups(m.channelGroups) : allGroupIds()) : null,
     // v1.7.0: aviso de não atendimento é texto do sistema, sem
     // arquivo de áudio; clientes novos mostram o texto e clientes
     // antigos só veem audioAvailable=false (nunca autoplay).
@@ -686,7 +818,12 @@ function isSender(m, identity) {
 // destino é a central).
 function isRecipientParty(m, identity) {
   if (!identity || isSender(m, identity)) return false;
-  if (m.scope === "general") return true;
+  if (m.scope === "general") {
+    if (identity.role === "operator") return true; // central ouve todos
+    const channels = sanitizeGroups(m.channelGroups).length
+      ? sanitizeGroups(m.channelGroups) : allGroupIds();
+    return groupsIntersect(channels, identityGroups(identity));
+  }
   if (m.scope === "group")
     return Array.isArray(m.recipientKeys) &&
       m.recipientKeys.includes(identity.key);
@@ -1167,6 +1304,7 @@ function clampDurationSec(raw) {
 
 const presence = new Map(); // userId -> { name, role, lastSeen, sse:Set<res>, audioReady }
 let speaker = null;         // userId transmitindo no canal GERAL
+let speakerGroups = [];     // grupo(s) do floor geral atual
 const calls = new Map();    // callId -> sessão de chamada ativa (grupo/individual)
 const userCall = new Map(); // userId -> callId (no máximo uma chamada por pessoa)
 // Recado após recusa/timeout do toque (v1.6.0): quem chamou ganha
@@ -1193,9 +1331,20 @@ function resolveNearLiveDestination(sender, destination) {
   const freeOnlineIds = (ids) => ids.filter((id) =>
     id !== sender.id && presence.has(id) && !userCall.has(id));
   if (destination.scope === "general") {
+    const resolvedGroups = resolveChannelGroups(sender,
+      destination.groups ?? destination.channelGroups ??
+      destination.group ?? destination.channelGroup);
+    if (resolvedGroups.error) return resolvedGroups;
+    const channels = resolvedGroups.groups;
+    const memberIds = [...presence.entries()]
+      .filter(([id, p]) => p.role === "operator" ||
+        groupsIntersect(channels, identityGroups(identityOf(id))))
+      .map(([id]) => id);
     return { scope: "general", recipient: null, recipientNormalized: null,
       recipientRole: null, recipientKeys: null, recipients: [],
-      recipientIds: freeOnlineIds([...presence.keys()]) };
+      channelGroups: channels, channelGroupLabels: groupLabels(channels),
+      beep: beepForGroups(channels),
+      recipientIds: freeOnlineIds(memberIds) };
   }
   if (destination.scope === "private") {
     const toRaw = String(destination.to || "").trim()
@@ -1300,7 +1449,9 @@ function createNearLiveMessage(session, pcm) {
     recado: false,
     scope: session.scope,
     sender: { id: session.sender.id, name: session.sender.name,
-      role: session.sender.role, normalized: session.sender.normalized },
+      role: session.sender.role, normalized: session.sender.normalized,
+      groups: session.sender.groups || [] },
+    channelGroups: session.channelGroups || [],
     recipient: session.recipient,
     recipientNormalized: session.recipientNormalized,
     recipientRole: session.recipientRole,
@@ -1426,7 +1577,10 @@ const relay = new AudioRelay({
     // No modo message nenhum frame é repassado (defesa em
     // profundidade; o ptt/start geral também não concede).
     if (!liveEnabled()) return null;
-    return speaker === userId ? { scope: "general" } : null;
+    return speaker === userId
+      ? { scope: "general", channelGroups: speakerGroups,
+          channelGroupLabels: groupLabels(speakerGroups),
+          beep: beepForGroups(speakerGroups) } : null;
   },
   // Motivo da rejeição p/ log do relay (frame fora de chamada no
   // modo message é o caso novo: canal aberto, mas sem sessão).
@@ -1449,8 +1603,14 @@ const relay = new AudioRelay({
           !call.participants.has(userId)) return [];
       return [...call.participants.keys()].filter((id) => id !== userId);
     }
-    // Geral: todos os outros que não estão em chamada.
-    return [...presence.keys()].filter((id) => id !== userId && !userCall.has(id));
+    // Geral: só membros do(s) grupo(s) do floor (+ central), fora
+    // de chamada. Isolamento igual ao da mensagem geral.
+    return [...presence.entries()]
+      .filter(([id, person]) => id !== userId && !userCall.has(id) &&
+        (person.role === "operator" ||
+          groupsIntersect(floor.channelGroups || speakerGroups,
+            identityGroups(identityOf(id)))))
+      .map(([id]) => id);
   },
   touchPresence(userId) {
     const p = presence.get(userId);
@@ -1521,7 +1681,11 @@ function publicUser(id) {
   const p = presence.get(id);
   // busy (v1.3.0): em qualquer chamada. Não revela com quem nem os
   // participantes de chamada alheia — só o selo Ocupado.
+  const groups = p.role === "operator" ? allGroupIds()
+    : (sanitizeGroups(p.groups).length ? sanitizeGroups(p.groups)
+      : allGroupIds());
   return p ? { id, name: p.name, role: p.role, status: statusOf(id),
+    groups, groupLabels: groupLabels(groups),
     busy: userCall.has(id), audioReady: !!p.audioReady,
     // v1.6.0 (aditivo): capacidade declarada da sessão. Não revela
     // com quem a pessoa está (tocando ou em chamada): só o busy.
@@ -1556,7 +1720,12 @@ function pushStatus(userId) {
 // mesmo isolamento, eventos private-* e campos operator/target.
 function participantSnapshot(userId) {
   const p = presence.get(userId);
-  return p ? { id: userId, name: p.name, role: p.role } : null;
+  if (!p) return null;
+  const groups = p.role === "operator" ? allGroupIds()
+    : (sanitizeGroups(p.groups).length ? sanitizeGroups(p.groups)
+      : allGroupIds());
+  return { id: userId, name: p.name, role: p.role, groups,
+    groupLabels: groupLabels(groups) };
 }
 function callSummary(call, extra = {}) {
   if (!call) return null;
@@ -1585,6 +1754,9 @@ function callSummary(call, extra = {}) {
     // escolhidos + starter; sem lista = presentes livres; individual
     // = o par). Participantes atuais podem mudar depois.
     selectedParticipantIds: [...(call.selectedParticipantIds || [])],
+    channelGroups: call.channelGroups || [],
+    channelGroupLabels: groupLabels(call.channelGroups || []),
+    beep: call.channelGroups?.length ? beepForGroups(call.channelGroups) : null,
     ...extra,
   };
   // v1.6.0 (aditivo): estado da sessão. Grupo e individual legada
@@ -1811,6 +1983,7 @@ function clearGeneralFloorFor(userIds) {
   if (speaker && userIds.includes(speaker)) {
     const previous = speaker;
     speaker = null;
+    speakerGroups = [];
     relay.endTransmission(previous, "preempted");
     pushEvent("floor", { speaker: null });
     pushStatus(previous);
@@ -1995,7 +2168,7 @@ function createIndividualCall({ starterId, targetId,
 function createCall({ type, starterId, participantIds, legacyPrivate = false,
     operatorId = null, targetId = null, selectedParticipantIds = null,
     state = "active", callerId = null, recipientId = null,
-    priority = false }) {
+    priority = false, channelGroups = [] }) {
   clearGeneralFloorFor(participantIds);
   const starter = participantSnapshot(starterId);
   const ringing = type === "individual" && state === "ringing";
@@ -2020,6 +2193,7 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
     everParticipants: new Map(),
     selectedParticipantIds: selectedParticipantIds
       ? [...new Set(selectedParticipantIds)] : [...new Set(participantIds)],
+    channelGroups: sanitizeGroups(channelGroups),
     participantChanges: [],
     interruptions: [],
     lastActivityAt: Date.now(),
@@ -2415,7 +2589,7 @@ function replaceSameIdentitySessions(newId) {
     // identidade (a sessão nova pode ainda não ter declarado).
     if (p.capabilities?.privateCallRing)
       me.capabilities = { ...(me.capabilities || {}), privateCallRing: true };
-    if (speaker === oldId) speaker = null;
+    if (speaker === oldId) { speaker = null; speakerGroups = []; }
     relay.userGone(oldId);
     for (const res of p.sse) { try { res.end(); } catch {} }
     presence.delete(oldId);
@@ -2448,7 +2622,8 @@ function removeUser(userId, reason = "left") {
   nearLive.userGone(userId); // cancela quase ao vivo dele, se houver
   presence.delete(userId);
   for (const [token, id] of sessions) if (id === userId) sessions.delete(token);
-  if (speaker === userId) { speaker = null; pushEvent("floor", { speaker: null }); }
+  if (speaker === userId) { speaker = null; speakerGroups = [];
+    pushEvent("floor", { speaker: null, channelGroups: [] }); }
   pushEvent("user-left", { userId, reason });
 }
 
@@ -2596,12 +2771,35 @@ const server = http.createServer(async (req, res) => {
         : fail(res, 401, "invalid_pin", "PIN da sala incorreto");
     }
     pinAttempts.delete(attKey);
+    // Grupos (v1.10.0): colaborador escolhe um ou os dois na
+    // entrada. Sem escolha: vale o ajuste guardado pela central;
+    // sem ajuste, legado ouve os dois. Central sempre todos.
+    let joinGroups = allGroupIds();
+    if (!asOperator) {
+      const requested = body.groups ?? body.channelGroups ?? body.group;
+      if (requested !== undefined) {
+        joinGroups = sanitizeGroups(requested);
+        const rawList = Array.isArray(requested) ? requested
+          : String(requested).split(",");
+        if (!joinGroups.length || joinGroups.length !==
+            new Set(rawList.map((x) => String(x).trim().toLowerCase())
+              .filter(Boolean)).size)
+          return fail(res, 400, "invalid_groups",
+            `groups deve conter um ou mais de: ${allGroupIds().join(", ")}`);
+      } else {
+        const known = store.listKnownNames()
+          .find((k) => k.normalized === normalizeName(clean));
+        if (sanitizeGroups(known?.groups).length)
+          joinGroups = sanitizeGroups(known.groups);
+      }
+    }
     const id = crypto.randomUUID();
     const token = crypto.randomBytes(24).toString("hex");
     const userRole = asOperator ? "operator" : "collaborator";
     const state = store.upsertUser({ id, name: clean, role: userRole, lastSeen: new Date().toISOString() });
     sessions.set(token, id);
     presence.set(id, { name: clean, role: userRole, lastSeen: Date.now(),
+      groups: joinGroups,
       sse: new Set(), audioReady: false,
       // v1.6.0: capacidade declarada na entrada (também vale no
       // heartbeat e no auth do WS). Sem declarar = legado direto.
@@ -2619,7 +2817,8 @@ const server = http.createServer(async (req, res) => {
     // Cadastro leve: colaborador que já entrou pode receber mensagem
     // de voz pelo nome mesmo offline depois.
     if (!asOperator)
-      store.upsertKnownName(clean, normalizeName(clean), new Date().toISOString());
+      store.upsertKnownName(clean, normalizeName(clean),
+        new Date().toISOString(), joinGroups);
     for (const oldId of replacedIds)
       pushEvent("user-left", { userId: oldId, reason: "replaced" }, { except: id });
     pushEvent("user-joined", { user }, { except: id });
@@ -2690,6 +2889,50 @@ const server = http.createServer(async (req, res) => {
       ringingCall: currentCallOf(me)?.state === "ringing"
         ? ringPayload(currentCallOf(me)) : null,
       communicationMode: communicationMode() });
+  // Central ajusta a participação de um colaborador nos grupos
+  // (online ou conhecido offline). Vale na hora p/ quem está online
+  // e fica guardado p/ a próxima entrada dele.
+  if (route === "POST /api/v1/groups/membership") {
+    const body = await readBody(req);
+    if (myRole !== "operator")
+      return fail(res, 403, "operator_only",
+        "só a central ajusta os grupos de um colaborador");
+    const groups = sanitizeGroups(body.groups ?? body.channelGroups);
+    const rawList = Array.isArray(body.groups) ? body.groups
+      : String(body.groups || "").split(",");
+    if (!groups.length || groups.length !==
+        new Set(rawList.map((x) => String(x).trim().toLowerCase())
+          .filter(Boolean)).size)
+      return fail(res, 400, "invalid_groups",
+        `groups deve conter um ou mais de: ${allGroupIds().join(", ")}`);
+    let targetId = body.userId || body.id || null;
+    let targetName = String(body.name || "").trim().replace(/\s+/g, " ");
+    if (targetId && presence.has(targetId))
+      targetName = presence.get(targetId).name;
+    if (!targetName)
+      return fail(res, 400, "invalid_target",
+        "informe userId (online) ou name do colaborador");
+    const normalized = normalizeName(targetName);
+    const onlineIds = [...presence.entries()]
+      .filter(([, person]) => person.role === "collaborator" &&
+        normalizeName(person.name) === normalized)
+      .map(([id]) => id);
+    if (targetId && !onlineIds.includes(targetId))
+      return fail(res, 404, "peer_offline",
+        "colaborador não está online; ajuste pelo nome");
+    for (const id of onlineIds) presence.get(id).groups = groups;
+    store.setKnownNameGroups(targetName, normalized, groups);
+    for (const id of onlineIds) {
+      pushStatus(id);
+      pushEvent("groups-updated",
+        { user: publicUser(id), groups, groupLabels: groupLabels(groups) },
+        { to: id });
+    }
+    return send(res, 200, { ok: true, name: targetName, groups,
+      groupLabels: groupLabels(groups),
+      user: onlineIds.length ? publicUser(onlineIds[0]) : null,
+      online: onlineIds.length > 0 });
+  }
   if (route === "GET /api/v1/ptt") {
     const call = currentCallOf(me);
     return send(res, 200, { speaker,
@@ -2782,6 +3025,18 @@ const server = http.createServer(async (req, res) => {
         "participantIds deve ser uma lista de ids de usuários online");
     const isOperator = myRole === "operator";
     const mine = currentCallOf(me);
+    // Canal da chamada: sem lista, é a chamada DO GRUPO escolhido
+    // (só membros dele entram; central pode ambos). Com lista
+    // explícita, pode ser mista dos dois lados.
+    const requestedChannel = body.groups ?? body.channelGroups ??
+      body.groupId ?? body.channelGroup ?? body.group;
+    let channelGroups = [];
+    if (body.participantIds === undefined || requestedChannel !== undefined) {
+      const resolved = resolveChannelGroups(identityOf(me), requestedChannel);
+      if (resolved.error)
+        return fail(res, 400, resolved.error.code, resolved.error.message);
+      channelGroups = resolved.groups;
+    }
 
     if (body.participantIds === undefined) {
       // Compatibilidade: sem lista = todos os presentes livres.
@@ -2791,7 +3046,9 @@ const server = http.createServer(async (req, res) => {
         return fail(res, 409, "caller_busy",
           "você já está em uma chamada individual; encerre-a antes de chamar em grupo",
           { call: callSummary(mine) });
-      const groups = activeGroupCalls();
+      const groups = activeGroupCalls().filter((call) =>
+        !call.channelGroups?.length ||
+        groupsIntersect(call.channelGroups, channelGroups));
       if (groups.length) {
         if (isOperator) {
           // Central entra/interrompe o grupo existente (o mais
@@ -2815,11 +3072,16 @@ const server = http.createServer(async (req, res) => {
         });
       }
       if (mine) detachFromCurrentCall(me, { byId: me, reason: "left" });
-      const freeIds = [...presence.keys()].filter((id) => !userCall.has(id));
-      const busyParticipants = [...presence.keys()]
+      const memberIds = [...presence.entries()]
+        .filter(([id, person]) => id === me || person.role === "operator" ||
+          groupsIntersect(channelGroups, identityGroups(identityOf(id))))
+        .map(([id]) => id);
+      const freeIds = memberIds.filter((id) => !userCall.has(id));
+      const busyParticipants = memberIds
         .filter((id) => userCall.has(id)).map(publicUser);
       const call = createCall({ type: "group", starterId: me,
-        participantIds: freeIds, selectedParticipantIds: freeIds });
+        participantIds: freeIds, selectedParticipantIds: freeIds,
+        channelGroups });
       return send(res, 201, groupResponse(call, busyParticipants));
     }
 
@@ -2838,7 +3100,8 @@ const server = http.createServer(async (req, res) => {
     const busySelected = onlineSelected.filter((id) => userCall.has(id));
     const freeSelected = onlineSelected.filter((id) => !userCall.has(id));
     const call = createCall({ type: "group", starterId: me,
-      participantIds: [me, ...freeSelected], selectedParticipantIds: selected });
+      participantIds: [me, ...freeSelected], selectedParticipantIds: selected,
+      channelGroups });
     let busyParticipants = [];
     let interruptedParticipants = [];
     if (isOperator) {
@@ -3226,7 +3489,7 @@ const server = http.createServer(async (req, res) => {
       .trim().toLowerCase();
     const wantsRecado = ["1", "true", "sim", "yes"].includes(recadoRaw);
     let scope = null, recipientName = null, recipientNormalized = null,
-      recipientRole = null;
+      recipientRole = null, channelGroups = [];
     const rejectRecipient = (status, code, message) => {
       req.resume();
       return fail(res, status, code, message);
@@ -3325,6 +3588,12 @@ const server = http.createServer(async (req, res) => {
         return rejectRecipient(400, "invalid_recipient",
           "scope=general não leva destinatário nomeado; tire o ?to= ou use scope=private");
       scope = "general";
+      const resolved = resolveChannelGroups(meIdentity,
+        url.searchParams.get("groups") ?? url.searchParams.get("group") ??
+        req.headers["x-channel-groups"]);
+      if (resolved.error)
+        return rejectRecipient(400, resolved.error.code, resolved.error.message);
+      channelGroups = resolved.groups;
     } else if (toNormalized === "operator" || toNormalized === "central" ||
         (scopeParam === "private" && !toNormalized && myRole === "collaborator")) {
       if (myRole === "operator")
@@ -3375,7 +3644,8 @@ const server = http.createServer(async (req, res) => {
       recado: wantsRecado,
       scope,
       sender: { id: me, name: meIdentity.name, role: meIdentity.role,
-        normalized: meIdentity.normalized },
+        normalized: meIdentity.normalized, groups: meIdentity.groups },
+      channelGroups,
       recipient: recipientName,
       recipientNormalized,
       recipientRole,
@@ -3436,9 +3706,13 @@ const server = http.createServer(async (req, res) => {
       return fail(res, 403, "operator_only", "nomes conhecidos somente para o operador da central");
     const onlineNormalized = new Set([...presence.values()]
       .filter((p) => p.role === "collaborator").map((p) => normalizeName(p.name)));
-    return send(res, 200, { names: store.listKnownNames().map((k) => ({
-      name: k.name, lastSeen: k.lastSeen, online: onlineNormalized.has(k.normalized),
-    })) });
+    return send(res, 200, { names: store.listKnownNames().map((k) => {
+      const groups = sanitizeGroups(k.groups).length
+        ? sanitizeGroups(k.groups) : allGroupIds();
+      return { name: k.name, lastSeen: k.lastSeen,
+        online: onlineNormalized.has(k.normalized),
+        groups, groupLabels: groupLabels(groups) };
+    }) });
   }
 
   // Pendentes do próprio usuário: fila de autoplay só com recados
@@ -3734,6 +4008,7 @@ const server = http.createServer(async (req, res) => {
   // sessão (floor da chamada — vale no modo message); senão, é o
   // floor do canal geral, como antes.
   if (route === "POST /api/v1/ptt/start" || route === "POST /api/v1/ptt/stop") {
+    const pttBody = await readBody(req).catch(() => ({}));
     const call = currentCallOf(me);
     if (call) {
       const scope = call.legacyPrivate ? "private" : call.type;
@@ -3766,15 +4041,26 @@ const server = http.createServer(async (req, res) => {
           code: "live_disabled", communicationMode: communicationMode() });
       if (speaker && speaker !== me)
         return send(res, 200, { granted: false, scope: "general", speaker });
+      const resolved = resolveChannelGroups(identityOf(me),
+        pttBody.groups ?? pttBody.channelGroups ?? pttBody.group);
+      if (resolved.error)
+        return send(res, 200, { granted: false, scope: "general", speaker,
+          code: resolved.error.code, message: resolved.error.message });
       speaker = me;
-      pushEvent("floor", { speaker });
+      speakerGroups = resolved.groups;
+      pushEvent("floor", { speaker, channelGroups: speakerGroups,
+        channelGroupLabels: groupLabels(speakerGroups),
+        beep: beepForGroups(speakerGroups) });
       pushStatus(me);
-      return send(res, 200, { granted: true, scope: "general", speaker });
+      return send(res, 200, { granted: true, scope: "general", speaker,
+        channelGroups: speakerGroups,
+        channelGroupLabels: groupLabels(speakerGroups) });
     }
     if (speaker === me) {
       speaker = null;
+      speakerGroups = [];
       relay.endTransmission(me, "floor-released");
-      pushEvent("floor", { speaker: null });
+      pushEvent("floor", { speaker: null, channelGroups: [] });
       pushStatus(me);
     }
     return send(res, 200, { granted: false, scope: "general", speaker });

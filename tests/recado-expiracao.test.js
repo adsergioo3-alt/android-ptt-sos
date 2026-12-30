@@ -56,7 +56,7 @@ const auditEntries = () => fs.readFileSync(path.join(dataDir, "audit.jsonl"), "u
 test("config expõe recado/expiredSummary/autoplay (padrão 2h) e resumo vazio", async () => {
   delete process.env.VOICE_MESSAGE_AUTOPLAY_TTL_MS;
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.8.0");
+  assert.equal(config.version, "1.10.0");
   assert.equal(config.protocolVersion, 2);
   assert.equal(config.features.recadoAoEntrar, true);
   assert.equal(config.features.expiredSummary, true);
@@ -67,6 +67,9 @@ test("config expõe recado/expiredSummary/autoplay (padrão 2h) e resumo vazio",
     recadoAoEntrar: true, recadoAutoplay: true,
     liveMessageAutoplay: true, missedMessageAutoplay: false,
     autoplayMissedMessages: false, unreadSummary: true,
+    individualMessage: true, privateMessageFromCalls: true,
+    individualMessageScope: "operator-collaborator",
+    channelGroups: ["portaria", "tecnica"],
   });
   assert.equal(config.features.missedMessageAutoplay, false);
   assert.equal(config.messageAutoplay.missedMessageAutoplay, false);
@@ -270,7 +273,7 @@ test("cliente web: botão Recado, modo armado, resumo e destaque", () => {
       "recadoModeCancelBtn"])
     assert.match(html, new RegExp(`id="${id}"`), id);
   assert.match(app, /armRecado\(name\)/);          // fluxo contextual
-  assert.doesNotMatch(app, /armRecado\(u\.name\)/); // sem botão no card
+  assert.match(app, /recadoBtn\.textContent = "Recado"/); // discreto no card (v1.9.0)
   assert.match(app, /offlineContacts/);             // conhecido/offline na lista única
   assert.match(app, /&recado=1/);                   // próximo envio é recado
   assert.match(app, /showExpiredSummary\(joined\.expiredSummary\)/);
