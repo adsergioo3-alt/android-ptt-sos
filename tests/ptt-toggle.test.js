@@ -13,8 +13,8 @@ const css = fs.readFileSync(path.join(root, "public", "style.css"), "utf8");
 
 test("botão FALAR retangular azul no topo, com estados verde/vermelho", () => {
   assert.match(html, /id="pttBtn"[^>]*aria-pressed="false"/);
-  assert.match(html, /id="pttLabel">FALAR</);
-  assert.match(html, /id="pttSub">para todos · toque para gravar</);
+  assert.match(html, /id="pttLabel">FALAR GERAL</);
+  assert.match(html, /id="pttSub">recado geral para todos · toque para gravar</);
   assert.match(html, /id="speakerBanner"/);
   assert.match(css, /#pttBtn \{[^}]*width: 100%; min-height: 84px; border-radius: 16px;/s);
   assert.match(css, /#pttBtn\.transmitting/); // verde transmitindo

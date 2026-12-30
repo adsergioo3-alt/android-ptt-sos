@@ -1,4 +1,4 @@
-/* Sentinela XP web v1.6.0 — uma tela só, óbvia no painel estreito:
+/* Sentinela XP web v1.6.1 — uma tela só, óbvia no painel estreito:
    estado em palavra simples, FALAR retangular grande no topo, no
    máximo 3 ações secundárias, mensagens e participantes em listas
    simples (3 visíveis, rolagem interna). Sem abas, sem selos, sem
@@ -26,11 +26,13 @@ html[data-theme="light"] {
   --ink: #10233f; --muted: #55708f; --line: #c3d5ee;
 }
 * { box-sizing: border-box; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
+html, body { max-width: 100%; overflow-x: clip; }
 body {
   margin: 0; min-height: 100vh; color: var(--ink); background: var(--bg);
-  display: grid; place-items: start center; padding: 12px 12px 20px;
+  padding: 12px 12px 20px;
 }
-main.appShell { width: min(520px, 100%); display: flex; flex-direction: column; }
+main.appShell { width: min(520px, 100%); margin: 0 auto; display: flex; flex-direction: column; min-width: 0; }
+main.appShell > *, #radioBox > * { min-width: 0; max-width: 100%; }
 button { cursor: pointer; border: 0; border-radius: 12px; font: inherit; }
 button:focus-visible, input:focus-visible { outline: 3px solid rgba(249,115,22,.45); outline-offset: 2px; }
 button:disabled { opacity: .45; cursor: default; }
@@ -217,6 +219,7 @@ html[data-theme="light"] #callParticipants button { color: #b91c1c; }
 /* Listas simples: nome + estado em palavra, um botão claro. */
 #messageList, #users { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
 #messageList li, #users li {
+  flex-wrap: wrap;
   background: var(--surface); border: 1px solid var(--line); padding: 9px 11px;
   border-radius: 12px; display: flex; align-items: center; gap: 10px;
   min-height: 62px;
@@ -241,7 +244,7 @@ html[data-theme="light"] #callParticipants button { color: #b91c1c; }
   color: var(--muted); font-size: 12.5px; font-weight: 650; margin-top: 1px;
   line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-#messageList .msgBtns, #users .userActions { display: flex; gap: 6px; flex-shrink: 0; }
+#messageList .msgBtns, #users .userActions { display: flex; gap: 6px; flex: 1 1 100%; } #users .userActions button { flex: 1; }
 #messageList button, #users button {
   background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line);
   padding: 8px 10px; font-size: 12.5px; font-weight: 850; white-space: nowrap;
@@ -272,7 +275,7 @@ html[data-theme="light"] #handsFreeBtn[aria-pressed="true"] { color: var(--green
   background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line);
   padding: 7px 10px; font-size: 12.5px; font-weight: 850; white-space: nowrap;
 }
-#auditBtn { flex: 1; background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); padding: 10px; font-size: 13.5px; font-weight: 850; margin-top: 10px; }
+#auditBtn { width: 100%; background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); padding: 10px; font-size: 13.5px; font-weight: 850; margin-top: 10px; }
 
 #expiredSummary {
   border: 1px solid rgba(245,158,11,.5); background: rgba(245,158,11,.12); color: #fbbf24;
@@ -294,7 +297,7 @@ html[data-theme="light"] #expiredSummary { color: #92400e; }
 #versionFooter { margin-top: 10px; text-align: center; opacity: .7; }
 
 /* 3 itens visíveis; o resto rola dentro da própria lista. */
-#messageList, #users, #callParticipants, .selectList, #knownNamesList {
+#messageList, #users, #callParticipants, .selectList {
   max-height: calc(3 * 62px + 2 * 6px);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -362,3 +365,19 @@ html[data-theme="light"] #expiredSummary { color: #92400e; }
   .secondaryActions button { font-size: 13px; padding: 12px 2px; }
   #logsModal, #auditModal { padding: 12px; max-height: 94vh; }
 }
+
+/* Painel estreito (Conecta Hub): nada cortado, sem rolagem lateral. */
+@media (max-width: 520px) {
+  body { padding: 8px 8px 14px; }
+  .roomTitle h1 { font-size: 19px; }
+  #pttBtn { gap: 10px; padding: 12px; }
+  #pttBtn .pttIcon { font-size: 26px; }
+  #pttLabel { font-size: 22px; }
+  #pttSub { font-size: 12.5px; }
+  .avatar { width: 32px; height: 32px; flex-basis: 32px; }
+  #messageList li, #users li { padding: 8px; gap: 8px; }
+  #users button, #messageList button { padding: 8px 4px; font-size: 12px; }
+}
+
+#callsBtn { font-size: 16px; letter-spacing: .06em; }
+#groupCallBtn { width: 100%; padding: 13px; margin-bottom: 10px; background: linear-gradient(145deg,var(--orange),var(--orange-dark)); color:#fff; font-size:15px; font-weight:900; }

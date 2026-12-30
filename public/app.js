@@ -83,6 +83,7 @@ let micStream = null;     // microfone REAL: só existe transmitindo
 let audioCtx = null;
 
 const users = new Map();  // userId -> { id, name, role, status }
+let knownContacts = []; // conhecidos (inclusive offline) p/ lista única
 // Defesa anti-duplicado: mesma identidade (papel + nome normalizado)
 // aparece uma vez só na lista; a sessão mais nova substitui a antiga.
 function identityKeyOf(u) {
@@ -323,7 +324,14 @@ function renderUsers() {
   if (me) renderCallPanel();
   const ul = $("users");
   ul.innerHTML = "";
-  for (const u of users.values()) {
+  // Lista ÚNICA de contatos: online + conhecidos offline, cada
+  // pessoa uma vez só (identidade papel+nome normalizado).
+  const onlineKeys = new Set([...users.values()].map(identityKeyOf));
+  const offlineContacts = (me.role === "operator" ? knownContacts : [])
+    .filter((n) => n?.name && !onlineKeys.has(identityKeyOf({ name: n.name, role: "collaborator" })))
+    .map((n) => ({ id: "offline:" + n.name, name: n.name, role: "collaborator", offline: true }));
+  const contacts = [...users.values(), ...offlineContacts];
+  for (const u of contacts) {
     const li = document.createElement("li");
     const inMyCall = currentCall?.participants.some((x) => x.id === u.id);
     const busy = isBusyUser(u);
@@ -340,7 +348,8 @@ function renderUsers() {
       (u.role === "operator" ? " · Central" : "");
     const statusEl = document.createElement("span");
     statusEl.className = "userStatus";
-    statusEl.textContent = speaking ? "Falando"
+    statusEl.textContent = u.offline ? "Fora da sala"
+      : speaking ? "Falando"
       : inMyCall ? "Na chamada"
       : busy ? "Ocupado"
       : "Livre";
@@ -351,7 +360,7 @@ function renderUsers() {
     // Chamada individual (Privado): qualquer par. Ocupado continua
     // chamável: colaborador recebe ocupado+recado; central escolhe
     // entrar/puxar/recado. Central em chamada também pode interromper.
-    if (callsEnabled() && u.id !== me.userId && !outgoingRing && !incomingRing &&
+    if (!u.offline && callsEnabled() && u.id !== me.userId && !outgoingRing && !incomingRing &&
         (!currentCall || (me.role === "operator" && busy))) {
       const btn = document.createElement("button");
       btn.className = "callBtn" + (busy && !inMyCall ? " busyCall" : "");
@@ -372,7 +381,6 @@ function renderUsers() {
         clearRecadoMode();
         $("messageTo").value = u.name;
         selectMessageDestination("private");
-        setParticipantsOpen(false);
         toggleRecording();
       };
       actions.appendChild(voiceBtn);
@@ -838,7 +846,7 @@ function updateMessageButton() {
   const sec = messageRecording
     ? Math.floor((Date.now() - recordStartedAt) / 1000) : 0;
   $("pttLabel").textContent = messageRecording
-    ? `GRAVANDO ${sec}s` : "FALAR";
+    ? `GRAVANDO ${sec}s` : "FALAR GERAL";
   $("pttSub").textContent = messageRecording
     ? "toque para enviar"
     : `para ${destinationLabel()} · toque para gravar`;
@@ -860,7 +868,7 @@ function updatePttUi(on, pending = false) {
     : "Toque para falar");
   $("pttLabel").textContent = pending
     ? "AGUARDE…"
-    : on ? "FALANDO" : "FALAR";
+    : on ? "FALANDO" : "FALAR GERAL";
   $("pttSub").textContent = pending
     ? "abrindo o canal"
     : on ? "toque para parar" : "para todos · toque para falar";
@@ -1255,7 +1263,7 @@ function updateCallTalkUi(on, pending = false) {
   btn.setAttribute("aria-pressed", on ? "true" : "false");
   btn.setAttribute("aria-label", on
     ? "Falando na chamada. Toque para parar" : "Toque para falar na chamada");
-  $("pttLabel").textContent = pending ? "AGUARDE…" : on ? "FALANDO" : "FALAR";
+  $("pttLabel").textContent = pending ? "AGUARDE…" : on ? "FALANDO" : "FALAR GERAL";
   $("pttSub").textContent = pending ? "abrindo o canal"
     : on ? "toque para parar" : "na chamada · toque para falar";
   document.body.classList.toggle("transmitting", on);
@@ -2331,25 +2339,10 @@ function tickNearLiveRx(rx) {
 async function refreshKnownNames() {
   if (me?.role !== "operator") return;
   const { names } = await get("/api/v1/known-names");
-  $("knownNames").innerHTML = (names || [])
+  knownContacts = names || [];
+  $("knownNames").innerHTML = knownContacts
     .map((n) => `<option value="${n.name.replace(/"/g, "&quot;")}">`).join("");
-  // Lista de conhecidos com botão Recado por pessoa (vale p/ offline:
-  // o recado espera e toca quando a pessoa entrar).
-  const ul = $("knownNamesList");
-  ul.innerHTML = "";
-  for (const n of names || []) {
-    const li = document.createElement("li");
-    const text = document.createElement("span");
-    text.textContent = `${n.name} · ${n.online ? "na sala" : "fora da sala"}`;
-    const btn = document.createElement("button");
-    btn.textContent = "Recado";
-    btn.title = "Deixar recado que toca quando " + n.name + " entrar";
-    btn.onclick = () => armRecado(n.name);
-    li.append(text, btn);
-    ul.appendChild(li);
-  }
-  if (!ul.children.length)
-    ul.innerHTML = "<li>Nenhum nome conhecido ainda.</li>";
+  renderUsers(); // offline entram na mesma lista única de contatos
 }
 
 // ----- auditoria de transmissões (só central) -----
@@ -2440,24 +2433,14 @@ function showVersion(v) {
 // Uma tela só: mensagens sempre visíveis; Participantes abre e
 // fecha embaixo (ligar, mensagem, recado, mãos livres e, p/ a
 // central, recado p/ quem está fora e histórico moram lá dentro).
-let participantsOpen = false;
+let callsOpen = false;
 function setParticipantsOpen(open) {
-  participantsOpen = !!open;
-  $("participantsPanel").hidden = !participantsOpen;
-  $("participantsBtn").setAttribute("aria-expanded", String(participantsOpen));
-  if (participantsOpen) {
-    renderUsers();
-    $("participantsPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }
+  callsOpen = open === undefined ? callsOpen : !!open;
+  $("participantsPanel").hidden = !callsOpen;
+  $("callsBtn").setAttribute("aria-expanded", String(callsOpen));
+  if (callsOpen) { renderUsers(); refreshKnownNames(); }
 }
-$("participantsBtn").onclick = () => setParticipantsOpen(!participantsOpen);
-// Recado (só central): abre Participantes nos conhecidos.
-$("recadoBtn").onclick = () => {
-  setParticipantsOpen(true);
-  $("operatorDetails").open = true;
-  refreshKnownNames();
-  $("knownNamesList").scrollIntoView({ behavior: "smooth", block: "nearest" });
-};
+$("callsBtn").onclick = () => setParticipantsOpen(!callsOpen);
 // A tela segue o servidor sem mostrar modo técnico: o FALAR grava
 // mensagem (message/hybrid ou destino privado) ou fala ao vivo
 // (live p/ todos); dentro de chamada, sempre fala na chamada.
@@ -2466,7 +2449,7 @@ function applyModeUi() {
   else $("callPanel").hidden = !callsEnabled();
   updateDestinationUi();
   if (!me) {
-    $("pttLabel").textContent = "FALAR";
+    $("pttLabel").textContent = "FALAR GERAL";
     $("pttSub").textContent = "entre na sala para falar";
   }
   if (me) { updatePttUi(false); updateSpeakerBanner(); }
@@ -2710,9 +2693,8 @@ function setupSession(joined) {
     if (ring.recipient?.id === me.userId) showIncomingRing(ring);
     else showOutgoingRing(ring);
   } else if (joined.call) showCall(joined.call, { incoming: true });
-  $("recadoBtn").hidden = me.role !== "operator";
   if (me.role === "operator") {
-    $("operatorBox").hidden = false;
+    $("auditBtn").hidden = false;
     refreshKnownNames();
   }
   showExpiredSummary(joined.expiredSummary); // resumo discreto, sem tocar fila velha
@@ -2736,7 +2718,6 @@ $("leaveBtn").onclick = async () => {
   users.clear();
   $("radioBox").hidden = true;
   $("joinBox").hidden = false;
-  $("recadoBtn").hidden = true;
   $("pttBtn").disabled = true;
   document.body.classList.remove("operator", "in-private");
   refreshJoinForm();

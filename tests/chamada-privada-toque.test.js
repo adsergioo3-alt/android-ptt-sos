@@ -157,7 +157,7 @@ async function connectAuthed(user, capabilities = { nearLive: true, privateCallR
 
 test("config: privateCallRing aditivo no protocolo 2, timeout configurável", async () => {
   const { json } = await call("/config");
-  assert.equal(json.version, "1.6.0");
+  assert.equal(json.version, "1.6.1");
   assert.equal(json.protocolVersion, 2);
   assert.deepEqual(json.privateCallRing, { enabled: true, timeoutMs: 700 });
   assert.deepEqual(json.capabilities.privateCallRing, json.privateCallRing);

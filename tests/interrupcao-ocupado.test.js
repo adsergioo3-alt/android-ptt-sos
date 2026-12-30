@@ -144,7 +144,7 @@ const pcmFrame = () => {
 
 test("config v1.3.0: features/guidance novas e busy sem revelar participantes", async () => {
   const { json } = await call("/config");
-  assert.equal(json.version, "1.6.0");
+  assert.equal(json.version, "1.6.1");
   assert.equal(json.protocolVersion, 2);
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
@@ -564,14 +564,14 @@ test("web limpa: login, sala, seleção, ocupado, mãos livres", () => {
   const css = fs.readFileSync(path.join(root, "public", "style.css"), "utf8");
   for (const id of ["joinBox", "serverStatus", "serverStatusText", "joinBtn",
       "room", "roomVersion", "meLabel", "leaveBtn", "speakerBanner",
-      "messagePanel", "participantsPanel", "recadoBtn",
-      "groupCallBtn", "handsFreeBtn", "participantsBtn", "pttBtn",
+      "messagePanel", "participantsPanel", "callsBtn",
+      "groupCallBtn", "handsFreeBtn", "pttBtn",
       "groupSelectBox", "groupSelectList", "groupConfirmBtn",
       "manageBox", "manageList", "manageAddBtn",
       "callNoticeBox", "callNoticeText", "callNoticeActions"])
     assert.match(html, new RegExp(`id="${id}"`), id);
   assert.match(html, />Colaborador</);
-  assert.match(html, /id="pttLabel">FALAR</);
+  assert.match(html, /id="pttLabel">FALAR GERAL</);
   assert.match(css, /--bg: #0a1628/);          // azul-marinho
   assert.match(css, /--orange: #f97316/);      // laranja destaque
   assert.match(css, /--green: #22c55e/);       // verde livre

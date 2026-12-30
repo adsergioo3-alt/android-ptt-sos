@@ -12,11 +12,11 @@ const app = fs.readFileSync(path.join(__dirname, "..", "public", "app.js"), "utf
 
 test("FALAR retangular grande no topo, antes das listas", () => {
   const ordem = ["speakerBanner", "pttBtn", "secondaryActions",
-    "messagePanel", "participantsPanel"].map((id) =>
+    "participantsPanel", "messagePanel"].map((id) =>
     html.indexOf(id === "secondaryActions" ? 'class="secondaryActions"' : `id="${id}"`));
   assert.ok(ordem.every((i) => i >= 0), ordem.join(","));
   assert.deepEqual([...ordem].sort((a, b) => a - b), ordem);
-  assert.match(html, /id="pttLabel">FALAR</);
+  assert.match(html, /id="pttLabel">FALAR GERAL</);
   assert.match(css, /#pttBtn \{[^}]*width: 100%; min-height: 84px; border-radius: 16px;/s);
   assert.doesNotMatch(css, /#pttBtn \{[^}]*border-radius: 50%/s);
   assert.match(css, /#pttBtn\.transmitting/);
@@ -28,16 +28,11 @@ test("no máximo 3 ações secundárias visíveis, nomes claros", () => {
   const nav = html.match(/<nav class="secondaryActions"[\s\S]*?<\/nav>/)[0];
   const buttons = [...nav.matchAll(/<button id="([^"]+)"[^>]*>([^<]+)<\/button>/g)];
   assert.ok(buttons.length <= 3, buttons.map((b) => b[1]).join(","));
-  assert.deepEqual(buttons.map((b) => b[2].trim()),
-    ["Chamar grupo", "Participantes", "Recado"]);
-  // Recado na linha é só da central; colaborador vê 2 ações.
-  assert.match(nav, /id="recadoBtn" type="button" hidden/);
-  assert.match(app, /\$\("recadoBtn"\)\.hidden = me\.role !== "operator";/);
+  assert.deepEqual(buttons.map((b) => b[2].trim()), ["CHAMADAS"]);
   // Mãos livres mora dentro de Participantes, não na linha.
   assert.ok(!nav.includes("handsFreeBtn"));
   const participants = html.slice(html.indexOf('id="participantsPanel"'));
   assert.ok(participants.includes('id="handsFreeBtn"'));
-  assert.ok(participants.includes('id="knownNamesList"')); // recado p/ quem está fora
   assert.ok(participants.includes('id="auditBtn"'));       // histórico da central
 });
 
@@ -66,9 +61,9 @@ test("estados em palavras simples: Livre, Gravando, Chamando, Ocupado", () => {
 
 test("listas simples mostram 3 itens e rolam por dentro", () => {
   assert.match(css,
-    /#messageList, #users, #callParticipants, \.selectList, #knownNamesList \{[^}]*max-height: calc\(3 \* 62px/s);
+    /#messageList, #users, #callParticipants, \.selectList \{[^}]*max-height: calc\(3 \* 62px/s);
   assert.match(css,
-    /#messageList, #users, #callParticipants, \.selectList, #knownNamesList \{[^}]*overflow-y: auto/s);
+    /#messageList, #users, #callParticipants, \.selectList \{[^}]*overflow-y: auto/s);
 });
 
 test("privada tocando: chamando com cancelar, aceitar/recusar com alerta", () => {
@@ -89,4 +84,26 @@ test("privada tocando: chamando com cancelar, aceitar/recusar com alerta", () =>
   assert.match(app, /call-rejected/);
   assert.match(app, /call-timeout/);
   assert.match(app, /Deixar recado/); // recusada/sem resposta oferece recado
+});
+
+test("lista única de contatos, sem duplicado nem segunda lista", () => {
+  assert.equal((html.match(/<ul id="users"><\/ul>/g) || []).length, 1);
+  assert.ok(!html.includes("knownNamesList"));
+  assert.ok(!html.includes("Recado para quem está fora"));
+  assert.match(html, /<h2>Chamadas<\/h2>/);
+  assert.match(html, /id="participantsPanel" hidden/); // contatos só dentro de Chamadas
+  assert.match(app, /const offlineContacts/);
+  assert.match(app, /onlineKeys\.has\(identityKeyOf/);
+  assert.match(app, /"Fora da sala"/);
+  // Por contato: Ligar, Mensagem e Recado.
+  for (const label of ['"Ligar"', '"Mensagem"', '"Recado"'])
+    assert.ok(app.includes("textContent = " + label), label);
+  assert.match(html, /recado geral para todos/);
+});
+
+test("painel estreito sem overflow nem rolagem horizontal", () => {
+  assert.match(css, /html, body \{ max-width: 100%; overflow-x: clip; \}/);
+  assert.match(css, /main\.appShell \{[^}]*margin: 0 auto;[^}]*min-width: 0;/s);
+  assert.match(css, /#users \.userActions \{ display: flex; gap: 6px; flex: 1 1 100%; \}/);
+  assert.match(css, /@media \(max-width: 520px\)/);
 });

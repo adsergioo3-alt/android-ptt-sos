@@ -57,8 +57,8 @@
         <button id="pttBtn" type="button" disabled aria-pressed="false">
           <span class="pttIcon" aria-hidden="true">🎙️</span>
           <span class="pttText">
-            <span id="pttLabel">FALAR</span>
-            <span id="pttSub">para todos · toque para gravar</span>
+            <span id="pttLabel">FALAR GERAL</span>
+            <span id="pttSub">recado geral para todos · toque para gravar</span>
           </span>
         </button>
         <button id="cancelMessageBtn" type="button" hidden>Cancelar gravação</button>
@@ -66,9 +66,7 @@
 
       <!-- No máximo 3 ações secundárias visíveis. -->
       <nav class="secondaryActions" aria-label="Ações">
-        <button id="groupCallBtn" type="button">Chamar grupo</button>
-        <button id="participantsBtn" type="button" aria-expanded="false">Participantes</button>
-        <button id="recadoBtn" type="button" hidden>Recado</button>
+        <button id="callsBtn" type="button" aria-expanded="false">CHAMADAS</button>
       </nav>
 
       <!-- Tocando para outra pessoa: cancelar enquanto espera. -->
@@ -124,6 +122,16 @@
         <button id="recadoModeCancelBtn" type="button">Cancelar</button>
       </div>
 
+      <section id="participantsPanel" hidden>
+        <h2>Chamadas</h2>
+        <button id="groupCallBtn" type="button">Chamar grupo (selecionar participantes)</button>
+        <ul id="users"></ul>
+        <button id="handsFreeBtn" type="button" aria-pressed="false">
+          <span>Mãos livres</span>
+        </button>
+        <p class="hint">Mãos livres: dentro de uma chamada, fale sem tocar no botão.</p>
+        <button id="auditBtn" type="button" hidden>Histórico de chamadas</button>
+      </section>
       <section id="messagePanel">
         <h2>Mensagens</h2>
         <p class="destLabel">Enviar para:</p>
@@ -137,24 +145,6 @@
         <ul id="messageList"></ul>
       </section>
 
-      <section id="participantsPanel" hidden>
-        <h2>Participantes</h2>
-        <ul id="users"></ul>
-        <button id="handsFreeBtn" type="button" aria-pressed="false">
-          <span>Mãos livres</span>
-        </button>
-        <p class="hint">Mãos livres: dentro de uma chamada, fale sem tocar no botão.</p>
-        <section id="operatorBox" hidden>
-          <details class="operatorHistory" id="operatorDetails">
-            <summary>Central: recado e histórico</summary>
-            <h3>Recado para quem está fora</h3>
-            <ul id="knownNamesList"></ul>
-            <div class="row">
-              <button id="auditBtn" type="button">Histórico de chamadas</button>
-            </div>
-          </details>
-        </section>
-      </section>
     </section>
     <footer id="versionFooter" class="hint">Sentinela</footer>
   </main>

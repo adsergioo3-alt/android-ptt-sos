@@ -41,7 +41,7 @@ test("modo vem do servidor: config + snapshot do join + protocolo", () => {
 
 test("botão principal grava por toque alternado no modo message", () => {
   assert.match(app, /if \(!currentCall && \(messageMode\(\) \|\| recadoTarget \|\|/);
-  assert.match(app, /"FALAR"/);
+  assert.match(app, /"FALAR GERAL"/);
   assert.match(app, /`GRAVANDO \$\{sec\}s`/);
   assert.match(app, /"toque para enviar"/);
   assert.match(app, /\$\("cancelMessageBtn"\)\.onclick = cancelRecording;/);
