@@ -1,4 +1,4 @@
-// Cliente web Sentinela XP v1.11.0: sala simples e tela exclusiva de Chamadas;
+// Cliente web Sentinela XP v1.12.0: sala simples e tela exclusiva de Chamadas;
 // única simples p/ painel estreito — estado em palavra simples
 // (Livre/Gravando/Chamando/Ocupado), FALAR retangular no topo, no
 // máximo 3 ações secundárias (Chamar grupo, Participantes e, p/ a
@@ -181,6 +181,7 @@ function renderSpeakGroupSelector() {
     btn.onclick = () => {
       speakGroups = [...opt.groups];
       renderSpeakGroupSelector();
+      renderIndividualMessageSelect();
       updateDestinationUi();
       logInfo(`Falar para: ${groupLabels(speakGroups).join(" + ")}.`);
     };
@@ -460,6 +461,12 @@ function canIndividualMessage(u) {
 }
 function armIndividualMessage(u) {
   if (!canIndividualMessage(u)) return;
+  // Pessoa fora do grupo ativo: o grupo ativo passa a ser o dela,
+  // p/ o seletor (filtrado por grupo) mostrar a seleção.
+  if (!inSelectedGroup(u) && u.groups?.length) {
+    speakGroups = [u.groups[0]];
+    renderSpeakGroupSelector();
+  }
   clearRecadoMode();
   setIndividualMessageSelectValue(u);
   selectMessageDestination("private");
@@ -497,11 +504,22 @@ function setIndividualMessageSelectValue(u) {
   const select = $("messageToSelect");
   if (select) select.value = individualSelectValue(u);
 }
+// Seletor individual filtrado pelo grupo selecionado (v1.12.0):
+// Portaria só mostra quem é da Portaria, Técnica idem; central em
+// Ambos (speakGroups com todos) mostra todos, sem duplicar quem
+// está nos dois. Central pertence a todos os grupos.
+function inSelectedGroup(u) {
+  if (u.role === "operator") return true;
+  const groups = u.groups?.length ? u.groups : myGroups();
+  const selected = speakGroups.length ? speakGroups : myGroups();
+  return groups.some((g) => selected.includes(g));
+}
 function renderIndividualMessageSelect(contacts = contactList()) {
   const select = $("messageToSelect");
   if (!select || !me) return;
   const previous = select.value;
-  const people = contacts.filter((u) => canIndividualMessage(u));
+  const people = contacts.filter((u) =>
+    canIndividualMessage(u) && inSelectedGroup(u));
   select.innerHTML = "";
   const placeholder = document.createElement("option");
   placeholder.value = "";
@@ -517,6 +535,20 @@ function renderIndividualMessageSelect(contacts = contactList()) {
   }
   if ([...select.options].some((o) => o.value === previous))
     select.value = previous;
+  else if (previous) {
+    // Trocar de grupo limpou a pessoa escolhida: volta ao geral
+    // com aviso discreto, nunca envia p/ fora do grupo.
+    select.value = "";
+    const dest = document.querySelector(
+      'input[name="messageDest"]:checked')?.value;
+    if (dest === "private" && !recadoTarget) {
+      selectMessageDestination("general");
+      setStatus("Pessoa fora do grupo selecionado: " +
+        "escolha outra pessoa ou volte ao grupo dela.");
+      logInfo("Seleção individual limpa: pessoa fora do grupo " +
+        groupLabels(speakGroups).join(" + ") + ".");
+    }
+  }
 }
 function renderUsers() {
   updateSpeakerBanner();
@@ -2089,10 +2121,11 @@ function selectedMessageDestination() {
   const separator = selected.indexOf(":");
   const role = separator >= 0 ? selected.slice(0, separator) : "";
   const name = separator >= 0 ? selected.slice(separator + 1) : "";
+  const groups = speakGroups.length ? [...speakGroups] : myGroups();
   if (me?.role === "operator")
     return { scope: "private", to: name, label: name || "colaborador",
-      recado: !!recadoTarget };
-  return { scope: "private", to: "operator",
+      groups, recado: !!recadoTarget };
+  return { scope: "private", to: "operator", groups,
     label: role === "operator" && name ? name : "Central" };
 }
 function selectMessageDestination(value) {
@@ -2212,6 +2245,8 @@ async function toggleRecording() {
     const query = dest.scope === "general"
       ? `scope=general&groups=${encodeURIComponent((dest.groups || []).join(","))}&durationSec=${durationSec.toFixed(1)}`
       : `to=${encodeURIComponent(dest.to)}&durationSec=${durationSec.toFixed(1)}` +
+        (dest.groups?.length
+          ? `&groups=${encodeURIComponent(dest.groups.join(","))}` : "") +
         (dest.recado ? "&recado=1" : "");
     const r = await fetch(`/api/v1/messages?${query}`, {
       method: "POST",
@@ -2304,7 +2339,8 @@ async function waitAudioReady(timeoutMs) {
 function nearLiveDestination(dest) {
   if (dest.scope === "general")
     return { scope: "general", groups: dest.groups || speakGroups };
-  return { scope: "private", to: dest.to };
+  return { scope: "private", to: dest.to,
+    groups: dest.groups || speakGroups };
 }
 
 // Retorna true se o quase ao vivo assumiu (começou ou erro já

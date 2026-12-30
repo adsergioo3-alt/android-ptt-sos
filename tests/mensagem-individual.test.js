@@ -55,7 +55,7 @@ const leaveAll = async (users) => {
 
 test("config anuncia mensagem individual a partir de Chamadas", async () => {
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.11.0");
+  assert.equal(config.version, "1.12.0");
   assert.equal(config.features.privateMessages, true);
   assert.equal(config.features.individualMessage, true);
   assert.equal(config.features.privateMessageFromCalls, true);
@@ -165,7 +165,7 @@ test("web e Android: Mensagem discreta no card, principal simples", () => {
     "com", "sentinela", "ptt", "MainActivity.kt"), "utf8");
   assert.match(main, /text = "Mensagem"/);
   assert.match(main, /text = "Recado"/);
-  assert.match(main, /armarMensagemIndividual\(nome, papel\)/);
+  assert.match(main, /armarMensagemIndividual\(nome, papel, grupos\)/);
   assert.match(main, /Mensagem individual p\/ \$nome/);
   assert.match(main, /estado\.destino != "general" -> "FALAR"/);
 });
@@ -180,7 +180,7 @@ test("seletor de mensagem individual pega pessoas da sala sem duplicar", () => {
   assert.doesNotMatch(html, /id="messageTo"/);
   assert.match(app, /function contactList\(\)/);
   assert.match(app, /function renderIndividualMessageSelect/);
-  assert.match(app, /contacts\.filter\(\(u\) => canIndividualMessage\(u\)\)/);
+  assert.match(app, /canIndividualMessage\(u\) && inSelectedGroup\(u\)/);
   assert.match(app, /u\.offline \? "Fora" : isBusyUser\(u\) \? "Ocupado" : "Livre"/);
   assert.match(app, /\$\("messageToSelect"\)\.addEventListener\("change"/);
   assert.match(app, /renderIndividualMessageSelect\(contacts\)/);

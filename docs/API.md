@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.11.0
+# API do Sentinela XP (v1) — servidor v1.12.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -1551,3 +1551,17 @@ Grupos de canal são definidos pelo servidor e anunciados no
 - Áudio perdido continua sem autoplay; recado e mensagem
   individual central↔colaborador não mudam.
 
+
+## Seletor individual por grupo (v1.12.0)
+
+`features.individualMessageSelectByGroup` anuncia: o seletor de
+mensagem individual só mostra quem é do grupo selecionado
+(Portaria/Técnica; central em Ambos mostra todos, sem duplicar quem
+está nos dois). Trocar de grupo atualiza o seletor na hora e limpa
+a seleção se a pessoa não é do novo grupo, com aviso discreto.
+Clientes novos declaram o grupo ativo também no envio individual —
+gravada `POST /messages?to=<nome>&groups=portaria` e quase-ao-vivo
+`destination:{scope:"private",to,groups:[...]}` — e o servidor
+recusa com `403 recipient_not_in_selected_group` se a pessoa não
+pertence ao grupo declarado. Sem `groups` = cliente antigo, como
+antes. Central pertence a todos os grupos.

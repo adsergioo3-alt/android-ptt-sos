@@ -1,9 +1,20 @@
-# Sentinela XP 📻 — v1.11.0
+# Sentinela XP 📻 — v1.12.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
 PTT (v1.10.0) como projeto limpo e independente — o repositório e o
 serviço antigos não foram alterados.
+
+## Novidade v1.12.0 — Seletor individual pelo grupo selecionado
+
+Ao escolher a pessoa para mensagem individual, o seletor mostra
+**somente quem é do grupo selecionado**: Portaria selecionada só
+lista quem é da Portaria, Técnica idem, e a central em **Ambos**
+vê todos, sem duplicar quem está nos dois. Trocar de grupo
+atualiza o seletor na hora; se a pessoa escolhida não é do novo
+grupo, a seleção é limpa com aviso discreto. O servidor garante o
+isolamento: envio individual declarando grupo fora do qual a
+pessoa está é recusado (`recipient_not_in_selected_group`).
 
 ## Novidade v1.10.0 — Portaria e Técnica + mensagem individual
 

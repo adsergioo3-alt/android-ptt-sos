@@ -307,6 +307,42 @@ function resolveChannelGroups(identity, requested) {
 function groupsIntersect(a, b) {
   return (a || []).some((id) => (b || []).includes(id));
 }
+// Grupos de um colaborador pelo nome normalizado: presença online
+// manda; offline conhecido usa o cadastro; desconhecido/legado sem
+// grupos = todos (compatibilidade, como identityGroups).
+function collaboratorGroupsByNormalized(normalized) {
+  for (const [id, person] of presence) {
+    if (person.role === "collaborator" &&
+        normalizeName(person.name) === normalized)
+      return identityGroups(identityOf(id) ||
+        { role: "collaborator", groups: person.groups });
+  }
+  const known = store.listKnownNames()
+    .find((k) => k.normalized === normalized);
+  const groups = sanitizeGroups(known?.groups);
+  return groups.length ? groups : allGroupIds();
+}
+// Mensagem individual filtrada pelo grupo selecionado (v1.12.0):
+// se o cliente declara o(s) grupo(s) ativo(s), o destinatário tem
+// de pertencer a um deles — o servidor garante o isolamento mesmo
+// se o cliente tentar enviar para fora do grupo. Central pertence
+// a todos. Sem grupos declarados = cliente antigo, como antes.
+function validateIndividualGroupSelection(sender, recipientRole,
+    recipientNormalized, requested) {
+  const hasRequest = requested !== undefined && requested !== null &&
+    !(typeof requested === "string" && !requested.trim()) &&
+    !(Array.isArray(requested) && !requested.length);
+  if (!hasRequest) return { groups: [] };
+  const resolved = resolveChannelGroups(sender, requested);
+  if (resolved.error) return resolved;
+  if (recipientRole === "operator") return { groups: resolved.groups };
+  const recipientGroups = collaboratorGroupsByNormalized(recipientNormalized);
+  if (!groupsIntersect(resolved.groups, recipientGroups))
+    return { error: { code: "recipient_not_in_selected_group",
+      message: `a pessoa escolhida não é do grupo ` +
+        `${groupLabels(resolved.groups).join(" + ")} selecionado` } };
+  return { groups: resolved.groups };
+}
 function isFullDuplexCall(call) {
   return !!call && privateCallFullDuplexEnabled() &&
     call.type === "individual" && (call.state || "active") === "active" &&
@@ -416,6 +452,9 @@ function configSnapshot(clientProtocol = null) {
       // do contato (ligar só se necessário); recado continua à parte.
       individualMessage: true,
       individualMessageSelect: true,
+      // v1.12.0: seletor individual só mostra quem é do grupo
+      // selecionado (Ambos = todos, sem duplicar).
+      individualMessageSelectByGroup: true,
       privateMessageFromCalls: true,
       // v1.10.0: canais Portaria/Técnica com isolamento total.
       channelGroups: true,
@@ -531,6 +570,7 @@ function configSnapshot(clientProtocol = null) {
         unreadSummary: true,
         individualMessage: true,
         individualMessageSelect: true,
+        individualMessageSelectByGroup: true,
         privateMessageFromCalls: true,
         individualMessageScope: "operator-collaborator",
         channelGroups: channelGroupsConfig().map((g) => g.id),
@@ -1357,6 +1397,11 @@ function resolveNearLiveDestination(sender, destination) {
         return err("private_recipient_not_allowed",
           "mensagem privada é só central<->colaborador: use scope general, " +
           "group com selecionados ou to=operator para falar com a central");
+      const groupCheck = validateIndividualGroupSelection(sender,
+        "operator", null,
+        destination.groups ?? destination.channelGroups ??
+        destination.group ?? destination.channelGroup);
+      if (groupCheck.error) return groupCheck;
       const operatorIds = [...presence.entries()]
         .filter(([id, p]) => p.role === "operator").map(([id]) => id);
       return { scope: "private", recipient: "Central",
@@ -1373,6 +1418,11 @@ function resolveNearLiveDestination(sender, destination) {
         toNormalized === sender.normalized)
       return err("invalid_recipient",
         "a central não envia mensagem privada para si mesma nem para o geral");
+    const groupCheck = validateIndividualGroupSelection(sender,
+      "collaborator", toNormalized,
+      destination.groups ?? destination.channelGroups ??
+      destination.group ?? destination.channelGroup);
+    if (groupCheck.error) return groupCheck;
     const ids = [...presence.entries()]
       .filter(([, p]) => p.role === "collaborator" &&
         normalizeName(p.name) === toNormalized)
@@ -3615,6 +3665,18 @@ const server = http.createServer(async (req, res) => {
     } else {
       return rejectRecipient(400, "invalid_recipient",
         "informe o destino: ?scope=general, ?to=<nome> (central) ou ?to=operator");
+    }
+    if (scope === "private") {
+      const groupCheck = validateIndividualGroupSelection(meIdentity,
+        recipientRole, recipientNormalized,
+        url.searchParams.get("groups") ?? url.searchParams.get("group") ??
+        req.headers["x-channel-groups"]);
+      if (groupCheck.error)
+        return rejectRecipient(
+          groupCheck.error.code === "recipient_not_in_selected_group"
+            ? 403 : 400,
+          groupCheck.error.code, groupCheck.error.message);
+      channelGroups = groupCheck.groups;
     }
     const durationSec = clampDurationSec(
       url.searchParams.get("durationSec") ?? req.headers["x-duration-sec"]);
