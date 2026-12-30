@@ -9,79 +9,80 @@
 </head>
 <body>
   <main class="appShell">
-    <!-- LOGIN limpo: marca, papel, nome, chave/PIN quando exigidos. -->
+    <!-- ENTRAR: nome, quem você é, entrar. Nada além disso. -->
     <section id="joinBox">
       <div class="loginBrand">
         <div class="brandMark" aria-hidden="true">📻</div>
-        <h1>Sentinela PTT <span id="versionBadge" class="versionBadge" title="Versão do Sentinela PTT">v…</span></h1>
-        <span class="serverPill" id="serverStatus"><span class="serverDot"></span><span id="serverStatusText">Conectando ao servidor…</span></span>
+        <h1>Sentinela <span id="versionBadge" class="versionBadge" title="Versão">v…</span></h1>
+        <p class="serverLine" id="serverStatus"><span class="serverDot"></span><span id="serverStatusText">Conectando…</span></p>
       </div>
-      <div class="roleRow" role="radiogroup" aria-label="Tipo de entrada">
+      <div class="roleRow" role="radiogroup" aria-label="Quem você é">
         <label class="roleCard"><input type="radio" name="role" value="collaborator" checked>
-          <span class="roleTitle">Colaborador</span><span class="roleSub">Equipe em campo</span></label>
+          <span class="roleTitle">Colaborador</span></label>
         <label class="roleCard" id="operatorLabel"><input type="radio" name="role" value="operator">
-          <span class="roleTitle">Central</span><span class="roleSub">Operador</span></label>
+          <span class="roleTitle">Central</span></label>
       </div>
       <input id="name" type="text" placeholder="Seu nome" maxlength="30" autocomplete="name">
       <input id="pin" type="password" inputmode="numeric" placeholder="PIN da sala" maxlength="12" hidden>
-      <input id="operatorPassword" type="password" placeholder="Chave da central" maxlength="64" hidden>
-      <p id="operatorNote" class="hint" hidden>Central indisponível neste servidor
-        (OPERATOR_PASSWORD não definida).</p>
+      <input id="operatorPassword" type="password" placeholder="Senha da central" maxlength="64" hidden>
+      <p id="operatorNote" class="hint" hidden>A central não está disponível neste servidor.</p>
       <button id="joinBtn">ENTRAR</button>
-      <details class="serverDetails">
-        <summary>Servidor</summary>
+      <details class="moreOptions">
+        <summary>Mais opções</summary>
         <p class="hint" id="joinServerInfo">—</p>
         <div class="row serverTools">
-          <button id="themeBtn" class="toolBtn" type="button" aria-label="Alternar tema" title="Alternar tema">☀️ Tema</button>
-          <button id="logsBtn" class="toolBtn" type="button" aria-label="Abrir diagnóstico" title="Diagnóstico">📋 Logs</button>
+          <button id="themeBtn" class="toolBtn" type="button">Tema claro</button>
+          <button id="logsBtn" class="toolBtn" type="button">Diagnóstico</button>
         </div>
       </details>
     </section>
 
-    <!-- SALA: estado + FALAR retangular no topo, ações discretas,
-         mensagens/participantes embaixo. Sem flutuantes. -->
+    <!-- SALA: uma tela só.
+         Estado em palavra simples -> FALAR grande -> até 3 ações ->
+         mensagens. Participantes (ligar, mensagem, recado, mãos
+         livres, histórico da central) abre pelo botão Participantes. -->
     <section id="radioBox" hidden>
       <header class="roomHeader">
         <div class="roomTitle">
           <h1 id="room">Sala Geral</h1>
-          <p><span id="meLabel">—</span> · <span id="modePillText">Mensagens</span> · <span id="roomVersion" class="roomVersion">v…</span></p>
+          <p><span id="meLabel">—</span> · <span id="roomVersion" class="roomVersion">v…</span></p>
         </div>
-        <button id="leaveBtn" class="leaveBtn" type="button" title="Sair da sala">Sair</button>
+        <button id="leaveBtn" class="leaveBtn" type="button">Sair</button>
       </header>
 
-      <p id="speakerBanner" class="speakerBanner" aria-live="polite">🟢 Canal livre — pronto.</p>
-      <p id="status" class="statusLine">Conectando…</p>
+      <p id="speakerBanner" class="speakerBanner" aria-live="polite">🟢 Livre</p>
+      <p id="status" class="statusLine" hidden></p>
 
-      <section class="pttDock" aria-label="Controle de transmissão">
+      <section class="pttDock" aria-label="Falar">
         <button id="pttBtn" type="button" disabled aria-pressed="false">
           <span class="pttIcon" aria-hidden="true">🎙️</span>
           <span class="pttText">
-            <span id="pttLabel">TOQUE P/ FALAR</span>
-            <span id="pttSub">um toque liga · outro desliga</span>
+            <span id="pttLabel">FALAR</span>
+            <span id="pttSub">para todos · toque para gravar</span>
           </span>
         </button>
         <button id="cancelMessageBtn" type="button" hidden>Cancelar gravação</button>
       </section>
 
-      <nav class="secondaryActions" aria-label="Ações da sala">
-        <button id="groupCallBtn" type="button">📞 <span>Grupo</span></button>
-        <button id="handsFreeBtn" type="button" aria-pressed="false">🎧 <span>Mãos livres</span></button>
-        <button id="participantsBtn" type="button">👥 <span>Participantes</span></button>
-        <button id="recadoBtn" type="button" hidden>📌 <span>Recado</span></button>
+      <!-- No máximo 3 ações secundárias visíveis. -->
+      <nav class="secondaryActions" aria-label="Ações">
+        <button id="groupCallBtn" type="button">Chamar grupo</button>
+        <button id="participantsBtn" type="button" aria-expanded="false">Participantes</button>
+        <button id="recadoBtn" type="button" hidden>Recado</button>
       </nav>
+
+      <!-- Tocando para outra pessoa: cancelar enquanto espera. -->
+      <div id="ringingBox" hidden>
+        <p id="ringingText">Chamando…</p>
+        <button id="ringCancelBtn" type="button">Cancelar chamada</button>
+      </div>
 
       <div id="micNoticeBox" hidden role="status" aria-live="polite">
         <p id="micNoticeText"></p>
-        <button id="micNoticeCloseBtn" type="button" class="secondary">Entendi — continuar ouvindo</button>
+        <button id="micNoticeCloseBtn" type="button" class="secondary">Entendi</button>
       </div>
 
-      <div id="privateBox" hidden>
-        <p id="privateText"></p>
-        <button id="endCallBtn">Encerrar chamada privada</button>
-      </div>
-
-      <!-- Avisos de chamada: aguardando (discreto), interrompida
-           pela central (claro), ocupado com escolhas. -->
+      <!-- Avisos que pedem uma escolha (ocupado, central entrou…). -->
       <div id="callNoticeBox" hidden>
         <p id="callNoticeText"></p>
         <div class="row" id="callNoticeActions"></div>
@@ -89,12 +90,11 @@
 
       <section id="callPanel" hidden>
         <div id="groupSelectBox" hidden>
-          <div class="sectionHead"><h2>Chamada em grupo</h2>
-            <span class="sectionNote">escolha quem entra</span></div>
+          <h2>Quem entra no grupo?</h2>
           <ul id="groupSelectList" class="selectList"></ul>
           <p class="hint" id="groupSelectHint"></p>
           <div class="row">
-            <button id="groupConfirmBtn" type="button">📞 Chamar selecionados</button>
+            <button id="groupConfirmBtn" type="button">Chamar grupo</button>
             <button id="groupCancelBtn" type="button">Cancelar</button>
           </div>
         </div>
@@ -102,109 +102,105 @@
           <p id="callText"></p>
           <ul id="callParticipants"></ul>
           <div id="manageBox" hidden>
-            <p class="manageTitle">Gerenciar participantes</p>
+            <p class="manageTitle">Adicionar ao grupo</p>
             <ul id="manageList" class="selectList"></ul>
             <p class="hint" id="manageHint"></p>
-            <button id="manageAddBtn" type="button">Adicionar selecionados</button>
+            <button id="manageAddBtn" type="button">Adicionar</button>
           </div>
           <div class="row callActions">
             <button id="callLeaveBtn" type="button" hidden>Sair da chamada</button>
             <button id="callEndBtn" type="button" hidden>Encerrar chamada</button>
           </div>
-          <p class="hint" id="callHint">Você já está ouvindo. Use o botão FALAR no topo.</p>
         </div>
       </section>
 
       <div id="voiceBox" hidden>
         <p id="voiceText"></p>
-        <button id="playVoiceBtn" hidden>▶️ Ouvir mensagens</button>
+        <button id="playVoiceBtn" hidden>Ouvir mensagens</button>
       </div>
       <p id="expiredSummary" class="expiredSummary" hidden></p>
       <div id="recadoModeBox" hidden>
-        <span>📌 <strong>Recado</strong> para <strong id="recadoModeName"></strong>
-          — grave e envie; toca sozinho quando a pessoa entrar ou sair da chamada.</span>
-        <button id="recadoModeCancelBtn" type="button">Cancelar recado</button>
+        <span>Recado para <strong id="recadoModeName"></strong> — toque em FALAR, grave e envie.</span>
+        <button id="recadoModeCancelBtn" type="button">Cancelar</button>
       </div>
 
-      <div class="roomMain">
-        <section id="messagePanel" hidden>
-          <div class="sectionHead">
-            <h2>Mensagens</h2>
-            <span class="sectionNote" id="messageModeNote">um toque grava · outro envia</span>
-          </div>
-          <div class="destRow" role="radiogroup" aria-label="Destino da mensagem">
-            <label><input type="radio" name="messageDest" value="general" checked> 📢 Geral</label>
-            <label><input type="radio" name="messageDest" value="private"> <span id="destPrivateLabel">🔒 Central</span></label>
-          </div>
-          <input id="messageTo" type="text" placeholder="Nome do colaborador" maxlength="30" list="knownNames" hidden>
-          <datalist id="knownNames"></datalist>
-          <div class="row" id="messageRecordRow" hidden>
-            <button id="messageRecordBtn" type="button">⏺️ Gravar mensagem</button>
-          </div>
-          <p id="messageRecordStatus" class="hint"></p>
-          <ul id="messageList"></ul>
-        </section>
+      <section id="messagePanel">
+        <h2>Mensagens</h2>
+        <p class="destLabel">Enviar para:</p>
+        <div class="destRow" role="radiogroup" aria-label="Enviar para">
+          <label><input type="radio" name="messageDest" value="general" checked> Todos</label>
+          <label><input type="radio" name="messageDest" value="private"> <span id="destPrivateLabel">Central</span></label>
+        </div>
+        <input id="messageTo" type="text" placeholder="Nome da pessoa" maxlength="30" list="knownNames" hidden>
+        <datalist id="knownNames"></datalist>
+        <p id="messageRecordStatus" class="hint"></p>
+        <ul id="messageList"></ul>
+      </section>
 
-        <section id="participantsPanel" hidden>
-          <div class="sectionHead">
-            <h2>Participantes</h2>
-            <span class="sectionNote">presença em tempo real</span>
-          </div>
-          <ul id="users"></ul>
-          <section id="operatorBox" hidden>
-            <details class="operatorHistory" id="operatorDetails">
-              <summary>Central: conhecidos, histórico e auditoria</summary>
-              <h3>Mensagem de voz p/ colaborador</h3>
-              <input id="voiceTo" type="text" placeholder="Nome do colaborador" maxlength="30" list="knownNames">
-              <div class="row">
-                <button id="recordBtn">⏺️ Gravar</button>
-                <button id="cancelRecordBtn" hidden>Cancelar</button>
-              </div>
-              <p id="recordStatus" class="hint"></p>
-              <h3>Conhecidos (recado p/ quem está offline)</h3>
-              <ul id="knownNamesList"></ul>
-              <h3>Mensagens enviadas</h3>
-              <ul id="sentMessages"></ul>
-              <div class="row">
-                <button id="auditBtn" type="button">🧾 Auditoria de transmissões</button>
-              </div>
-            </details>
-          </section>
+      <section id="participantsPanel" hidden>
+        <h2>Participantes</h2>
+        <ul id="users"></ul>
+        <button id="handsFreeBtn" type="button" aria-pressed="false">
+          <span>Mãos livres</span>
+        </button>
+        <p class="hint">Mãos livres: dentro de uma chamada, fale sem tocar no botão.</p>
+        <section id="operatorBox" hidden>
+          <details class="operatorHistory" id="operatorDetails">
+            <summary>Central: recado e histórico</summary>
+            <h3>Recado para quem está fora</h3>
+            <ul id="knownNamesList"></ul>
+            <div class="row">
+              <button id="auditBtn" type="button">Histórico de chamadas</button>
+            </div>
+          </details>
         </section>
-      </div>
+      </section>
     </section>
-    <footer id="versionFooter" class="hint">Sentinela PTT</footer>
+    <footer id="versionFooter" class="hint">Sentinela</footer>
   </main>
 
-  <!-- Diagnóstico: modal de logs da sessão -->
+  <!-- Chamada privada tocando: aceitar ou recusar, como telefonema. -->
+  <div id="ringOverlay" hidden>
+    <div id="ringModal" role="dialog" aria-modal="true" aria-labelledby="ringTitle">
+      <p class="ringIcon" aria-hidden="true">📞</p>
+      <h2 id="ringTitle">Chamada</h2>
+      <p id="ringText"></p>
+      <div class="ringActions">
+        <button id="ringAcceptBtn" type="button">Aceitar</button>
+        <button id="ringRejectBtn" type="button">Recusar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Diagnóstico (só em Mais opções, na entrada) -->
   <div id="logsOverlay" hidden>
     <div id="logsModal" role="dialog" aria-modal="true" aria-labelledby="logsTitle">
       <div class="logsHead">
-        <h2 id="logsTitle">📋 Logs da sessão</h2>
-        <button id="logsCloseBtn" type="button" title="Fechar (Esc)" aria-label="Fechar logs">✕</button>
+        <h2 id="logsTitle">Diagnóstico</h2>
+        <button id="logsCloseBtn" type="button" title="Fechar" aria-label="Fechar">✕</button>
       </div>
-      <p class="logsHint">Diagnóstico local desta página (últimas 300 entradas).
-        Sem PIN, senha ou token. Copie e envie para análise se algo falhar.</p>
+      <p class="logsHint">Registro desta página, sem senha nem PIN. Copie e envie se algo falhar.</p>
       <div class="logsTools">
-        <button id="logsCopyBtn" type="button">📋 Copiar</button>
-        <button id="logsDownloadBtn" type="button">⬇️ Baixar .txt</button>
-        <button id="logsClearBtn" type="button">🗑️ Limpar</button>
-        <label class="logsAuto"><input id="logsAutoScroll" type="checkbox" checked> Rolagem automática</label>
+        <button id="logsCopyBtn" type="button">Copiar</button>
+        <button id="logsDownloadBtn" type="button">Baixar</button>
+        <button id="logsClearBtn" type="button">Limpar</button>
+        <label class="logsAuto"><input id="logsAutoScroll" type="checkbox" checked> Acompanhar</label>
       </div>
       <pre id="logsView" tabindex="0"></pre>
     </div>
   </div>
-  <!-- Auditoria (só central): transmissões recentes + exportação -->
+
+  <!-- Histórico (só central, dentro de Participantes) -->
   <div id="auditOverlay" hidden>
     <div id="auditModal" role="dialog" aria-modal="true" aria-labelledby="auditTitle">
       <div class="logsHead">
-        <h2 id="auditTitle">🧾 Auditoria de transmissões</h2>
-        <button id="auditCloseBtn" type="button" title="Fechar (Esc)" aria-label="Fechar auditoria">✕</button>
+        <h2 id="auditTitle">Histórico de chamadas</h2>
+        <button id="auditCloseBtn" type="button" title="Fechar" aria-label="Fechar">✕</button>
       </div>
-      <p class="logsHint" id="auditNote">Quem falou, quando, para quem e por quanto tempo.</p>
+      <p class="logsHint" id="auditNote">Quem falou, quando e para quem.</p>
       <div class="logsTools">
-        <button id="auditRefreshBtn" type="button">🔄 Atualizar</button>
-        <button id="auditCsvBtn" type="button">⬇️ Exportar CSV</button>
+        <button id="auditRefreshBtn" type="button">Atualizar</button>
+        <button id="auditCsvBtn" type="button">Baixar planilha</button>
       </div>
       <ul id="auditList"></ul>
     </div>

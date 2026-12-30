@@ -22,7 +22,9 @@ test("sem WebRTC mesh: nenhum peer/ICE/track silenciosa/sinalização", () => {
 
 test("canal de áudio: WebSocket /api/v1/audio, auth na 1ª mensagem, sem token na URL", () => {
   assert.match(app, /new WebSocket\(`\$\{proto\}\/\/\$\{location\.host\}\/api\/v1\/audio`\)/);
-  assert.match(app, /ws\.send\(JSON\.stringify\(\{ type: "auth", token: me\.token \}\)\)/);
+  // Auth na 1ª mensagem, declarando a capacidade do quase ao vivo.
+  assert.match(app, /ws\.send\(JSON\.stringify\(\{ type: "auth", token: me\.token,/);
+  assert.match(app, /capabilities: \{ nearLive: true, privateCallRing: true \}/);
   assert.doesNotMatch(app, /api\/v1\/audio\?/);
   assert.match(app, /ws\.binaryType = "arraybuffer"/);
 });

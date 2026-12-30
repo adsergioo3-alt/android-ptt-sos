@@ -63,6 +63,37 @@
 //   Cada transmissão gera registro de auditoria (data/audit.jsonl) e
 //   log de diagnóstico; gravação de áudio só com RECORD_AUDIO=1
 //   (desligada por padrão).
+// - Quase ao vivo (v1.5.0, PREPARADO LOCALMENTE, não publicado): no
+//   modo message, a mensagem é enviada em pedaços numerados de PCM
+//   pelo mesmo WS enquanto a pessoa fala; quem declarou
+//   capabilities.nearLive no auth ouve com ~bufferMs de atraso e,
+//   ao encerrar, o servidor monta o WAV e cria a mensagem normal no
+//   histórico (expiração autoplay 2 h, receipts, fila offline).
+//   App antigo não recebe pedaço — só a mensagem final. Recado NÃO
+//   usa quase ao vivo. Escopos: geral, privado central<->colaborador
+//   e grupo de selecionados online (scope "group" + recipientKeys,
+//   isolamento total). Desligável com SENTINELA_NEAR_LIVE=0; o
+//   servidor manda chunkMs/bufferMs no /config e o cliente obedece.
+//   Protocolo completo em docs/API.md ("Quase ao vivo").
+// - Chamada privada como telefonema (v1.6.0, PREPARADO LOCALMENTE,
+//   não publicado): individual/privada nova p/ destinatário que
+//   declarou capabilities.privateCallRing (no /join, no heartbeat
+//   ou no auth do WS de áudio) nasce em estado "ringing": toca p/
+//   ele (call-ringing), quem chamou vê "chamando"
+//   (call-ringing-state) e áudio/floor só liberam no aceite
+//   (call-accepted + call-started). Recusa/timeout/cancelamento
+//   têm eventos próprios e oferecem recado a quem chamou.
+//   Destinatário antigo, sem a capacidade, entra direto como antes
+//   (compatibilidade). Grupo continua entrando direto ouvindo;
+//   interrupção explícita da central (join/pull/urgente/privada
+//   puxando ocupado) continua direta; chamada normal da central
+//   p/ pessoa livre toca com prioridade indicada, sem entrar muda.
+//   Timeout PRIVATE_CALL_RING_TIMEOUT_MS (padrão 30000);
+//   SENTINELA_PRIVATE_CALL_RING=0 desliga (volta ao direto).
+//   Web v1.6.0: tela única simples p/ painel estreito (FALAR
+//   retangular no topo, no máximo 3 ações secundárias visíveis,
+//   estados Livre/Gravando/Chamando/Ocupado, listas de 3 com
+//   rolagem interna; o resto mora em Participantes/contextual).
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
@@ -71,6 +102,7 @@ const crypto = require("crypto");
 const store = require("./store");
 const { handleUpgrade } = require("./ws");
 const { AudioRelay } = require("./audio-relay");
+const { NearLiveManager } = require("./near-live");
 const audit = require("./audit");
 
 // Fonte única da versão: package.json. Toda mudança entregue sobe a
@@ -127,10 +159,68 @@ function callsEnabled() {
   const raw = String(process.env.SENTINELA_CALLS ?? "").trim().toLowerCase();
   return !["0", "false", "off", "no"].includes(raw);
 }
-// Canal de áudio disponível: voz geral ao vivo (live/hybrid) OU
-// chamadas. É isto que features.liveAudio/audio.enabled refletem.
+// Chamada privada com toque (v1.6.0): ligada por padrão junto com
+// as chamadas; SENTINELA_PRIVATE_CALL_RING=0 (ou false/off/no)
+// desliga e toda individual volta a entrar direto, como antes.
+function privateCallRingEnabled() {
+  if (!callsEnabled()) return false;
+  const raw = String(process.env.SENTINELA_PRIVATE_CALL_RING ?? "")
+    .trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(raw);
+}
+// Tempo tocando antes de virar "sem resposta" (call-timeout).
+// Padrão 30 s; teto de 10 min só p/ não estourar o timer.
+function privateCallRingTimeoutMs() {
+  const n = Number(process.env.PRIVATE_CALL_RING_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 10 * 60 * 1000) : 30000;
+}
+function privateCallRingConfig() {
+  return { enabled: privateCallRingEnabled(),
+    timeoutMs: privateCallRingTimeoutMs() };
+}
+// Quase ao vivo (v1.5.0): ligado por padrão; só
+// SENTINELA_NEAR_LIVE=0 (ou false/off/no) desliga. O servidor manda
+// chunkMs/bufferMs no /config e o cliente obedece.
+function nearLiveEnabled() {
+  const raw = String(process.env.SENTINELA_NEAR_LIVE ?? "").trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(raw);
+}
+function nearLiveChunkMs() {
+  // Teto de 1000 ms: pedaço maior, em base64, passaria do payload
+  // máximo do WebSocket (64 KB em src/ws.js).
+  const n = Number(process.env.SENTINELA_NEAR_LIVE_CHUNK_MS);
+  return Number.isInteger(n) && n >= 100 && n <= 1000 ? n : 500;
+}
+function nearLiveBufferMs() {
+  const n = Number(process.env.SENTINELA_NEAR_LIVE_BUFFER_MS);
+  return Number.isInteger(n) && n >= 0 && n <= 10000 ? n : 1500;
+}
+function nearLiveIdleMs() {
+  const n = Number(process.env.SENTINELA_NEAR_LIVE_IDLE_MS);
+  return Number.isFinite(n) && n > 0 ? n : 15000; // 15 s sem pedaço = cancela
+}
+function nearLiveMaxSessionMs() {
+  const n = Number(process.env.SENTINELA_NEAR_LIVE_MAX_SESSION_MS);
+  return Number.isFinite(n) && n > 0 ? n : 90000; // teto absoluto da sessão
+}
+function nearLiveConfig() {
+  return {
+    enabled: nearLiveEnabled(),
+    chunkMs: nearLiveChunkMs(),
+    bufferMs: nearLiveBufferMs(),
+    maxDurationSec: VOICE_MAX_DURATION_SEC,
+    format: "pcm_s16le",
+    sampleRate: 16000,
+    channels: 1,
+    scopes: ["general", "private", "group"],
+  };
+}
+// Canal de áudio disponível: voz geral ao vivo (live/hybrid),
+// chamadas OU quase ao vivo (ouvir os pedaços no modo message).
+// features.liveAudio continua sendo geral/chamada; audio.enabled
+// reflete o canal aberto por qualquer um dos três motivos.
 function audioChannelEnabled() {
-  return liveEnabled() || callsEnabled();
+  return liveEnabled() || callsEnabled() || nearLiveEnabled();
 }
 
 // Versão de protocolo do cliente: header X-Sentinela-Protocol ou
@@ -172,6 +262,8 @@ function configSnapshot(clientProtocol = null) {
   const mode = communicationMode();
   const live = mode !== "message";
   const calls = callsEnabled();
+  const nearLive = nearLiveConfig();
+  const privateCallRing = privateCallRingConfig();
   return {
     version: VERSION,
     protocolVersion: PROTOCOL_VERSION,
@@ -207,6 +299,16 @@ function configSnapshot(clientProtocol = null) {
       callWaiting: calls,
       operatorInterrupt: calls,
       busyRecado: calls,
+      // v1.5.0: quase ao vivo (pedaços de PCM pelo WS de áudio no
+      // modo message; vira mensagem normal no histórico ao encerrar)
+      // + mensagem p/ grupo de selecionados (scope "group").
+      nearLive: nearLive.enabled,
+      groupMessages: nearLive.enabled,
+      // v1.6.0: privada como telefonema (ringing) p/ quem declara
+      // capabilities.privateCallRing; legado sem capacidade entra
+      // direto. privateCallRinging é alias aditivo do mesmo valor.
+      privateCallRing: privateCallRing.enabled,
+      privateCallRinging: privateCallRing.enabled,
     },
     capabilities: {
       voiceMessageMaxBytes: voiceMaxBytes(),
@@ -217,6 +319,11 @@ function configSnapshot(clientProtocol = null) {
       voiceMessageMimeTypes: Object.keys(VOICE_FORMATS),
       privateCallTimeoutMs: privateTimeoutMs(),
       callTimeoutMs: privateTimeoutMs(),
+      // v1.5.0 (aditivo): parâmetros do quase ao vivo que o
+      // servidor manda e o cliente obedece.
+      nearLive,
+      // v1.6.0 (aditivo): toque da chamada privada.
+      privateCallRing,
     },
     // Orientações para o cliente montar a tela sem regra fixa no APK.
     clientGuidance: {
@@ -255,6 +362,39 @@ function configSnapshot(clientProtocol = null) {
         callWaiting: calls,
         operatorInterrupt: calls,
         busyRecado: calls,
+        // v1.6.0: privada toca antes de entrar (só p/ quem declara
+        // a capacidade); grupo e interrupção explícita da central
+        // continuam diretos. Áudio/floor só após o aceite.
+        privateCallRing: privateCallRing.enabled,
+        privateCallRingTimeoutMs: privateCallRing.timeoutMs,
+        declarePrivateCallRingCapability: true,
+        ringAcceptReject: privateCallRing.enabled,
+        offerRecadoOnRejectOrTimeout: privateCallRing.enabled,
+      },
+      // v1.6.0 (mesmo objeto): declare capabilities.privateCallRing
+      // no /join, no heartbeat ou no auth do WS p/ receber o toque;
+      // sem declarar, a privada entra direto (legado).
+      privateCallRing: {
+        ...privateCallRing,
+        declareCapability: true,
+        groupAutoJoin: true,
+        operatorInterruptDirect: true,
+        audioOnlyAfterAccept: true,
+      },
+      // Quase ao vivo: no modo message, sem recado e com
+      // enabled=true, o botão falar envia pedaços numerados de PCM
+      // pelo WS (declarando capabilities.nearLive no auth), mantém
+      // cópia p/ reenviar faltantes e encerra com totalChunks;
+      // quem ouve toca com bufferMs, pede faltantes, confirma
+      // played ao terminar e suprime o autoplay duplicado pelo
+      // messageId/nearLiveTxId. Recado e fallback (desligado/sem
+      // WS) continuam pelo caminho gravado de sempre.
+      nearLive: {
+        ...nearLive,
+        declareCapability: true,
+        destinations: ["general", "private", "group"],
+        recadoUsesNearLive: false,
+        suppressAutoplayByMessageId: true,
       },
     },
     negotiation: negotiationFor(clientProtocol),
@@ -263,9 +403,11 @@ function configSnapshot(clientProtocol = null) {
     // chamadas (qualquer modo). No modo message, abrir o canal só
     // para chamada — frame fora de chamada é rejeitado no servidor.
     audio: {
-      enabled: live || calls,
+      enabled: live || calls || nearLive.enabled,
       forGeneralLive: live,
       forCalls: calls,
+      forNearLive: nearLive.enabled,
+      nearLive,
       transport: "websocket",
       path: "/api/v1/audio",
       format: "pcm_s16le",
@@ -283,6 +425,8 @@ function configSnapshot(clientProtocol = null) {
     operatorAvailable: !!process.env.OPERATOR_PASSWORD,
     privateCallTimeoutMs: privateTimeoutMs(),
     callsEnabled: calls,
+    // v1.6.0 (aditivo, mesmo objeto de capabilities/clientGuidance).
+    privateCallRing,
     voiceMessage: {
       maxBytes: voiceMaxBytes(),
       ttlMs: voiceTtlMs(),
@@ -290,10 +434,14 @@ function configSnapshot(clientProtocol = null) {
       retentionMs: voiceRetentionMs(),
       maxDurationSec: VOICE_MAX_DURATION_SEC,
       mimeTypes: Object.keys(VOICE_FORMATS),
-      scopes: ["general", "private"],
+      // "group" (v1.5.0) só nasce do quase ao vivo p/ selecionados;
+      // cliente antigo só vê a mensagem se for destinatário.
+      scopes: ["general", "private", "group"],
       receipts: true,
       replay: true,
     },
+    // v1.5.0 (aditivo, mesmo objeto de capabilities/audio).
+    nearLive,
   };
 }
 
@@ -369,12 +517,24 @@ function normalizeMessage(m) {
   // (recado ao entrar da central: privado p/ colaborador nomeado,
   // sem validade de autoplay). Mensagem antiga sem kind = normal.
   const kind = (m.kind === "recado" || m.recado === true) ? "recado" : "message";
+  // scope "group" (v1.5.0, quase ao vivo p/ selecionados): só os
+  // recipientKeys ouvem — isolamento igual ao privado, p/ vários.
+  // Cliente antigo só vê a mensagem se for um dos destinatários.
   const scope = kind === "recado" ? "private"
-    : (m.scope === "general" ? "general" : "private");
+    : (m.scope === "general" || m.scope === "group" ? m.scope : "private");
+  const recipientKeys = scope === "group" && Array.isArray(m.recipientKeys)
+    ? m.recipientKeys.filter((k) => typeof k === "string") : null;
+  const recipients = scope === "group" && Array.isArray(m.recipients)
+    ? m.recipients.filter((r) => r && typeof r === "object")
+        .map((r) => ({ name: r.name || "?", role: r.role || "collaborator",
+          normalized: r.normalized || normalizeName(r.name || ""),
+          key: r.key || identityKey(r.role || "collaborator",
+            r.normalized || normalizeName(r.name || "")) }))
+    : [];
   // Recado antigo é central -> colaborador; recado ao ocupado
   // (v1.3.0) pode ter destinatário colaborador OU central nomeada,
   // então o recipientRole gravado é respeitado quando existe.
-  const recipientRole = scope === "general" ? null
+  const recipientRole = scope !== "private" ? null
     : (m.recipientRole === "operator" || m.recipientRole === "collaborator")
       ? m.recipientRole
       : kind === "recado" ? "collaborator" : "collaborator";
@@ -389,8 +549,14 @@ function normalizeMessage(m) {
   }
   const normalized = {
     ...m, kind, recado: kind === "recado", scope, sender, recipientRole,
-    recipient: scope === "general" ? null : (m.recipient ?? null),
-    recipientNormalized: scope === "general" ? null : (m.recipientNormalized ?? null),
+    recipient: scope !== "private" ? null : (m.recipient ?? null),
+    recipientNormalized: scope !== "private" ? null : (m.recipientNormalized ?? null),
+    // v1.5.0 (aditivo): grupo de selecionados + marca do quase ao
+    // vivo. nearLiveTxId deixa o cliente suprimir o autoplay
+    // duplicado de quem já ouviu os pedaços.
+    recipientKeys, recipients,
+    nearLive: m.nearLive === true,
+    nearLiveTxId: typeof m.nearLiveTxId === "string" ? m.nearLiveTxId : null,
     durationSec: typeof m.durationSec === "number" ? m.durationSec : null,
     receipts,
   };
@@ -419,6 +585,9 @@ function isSender(m, identity) {
 function isRecipientParty(m, identity) {
   if (!identity || isSender(m, identity)) return false;
   if (m.scope === "general") return true;
+  if (m.scope === "group")
+    return Array.isArray(m.recipientKeys) &&
+      m.recipientKeys.includes(identity.key);
   if (m.recipientRole === "operator") {
     // Privado p/ central sem nome: qualquer sessão da central.
     // Recado ao ocupado p/ central NOMEADA: só aquela identidade.
@@ -740,18 +909,232 @@ const presence = new Map(); // userId -> { name, role, lastSeen, sse:Set<res>, a
 let speaker = null;         // userId transmitindo no canal GERAL
 const calls = new Map();    // callId -> sessão de chamada ativa (grupo/individual)
 const userCall = new Map(); // userId -> callId (no máximo uma chamada por pessoa)
+// Recado após recusa/timeout do toque (v1.6.0): quem chamou ganha
+// uma janela curta p/ deixar recado p/ aquela pessoa pelo caminho
+// existente (?to=<nome>&recado=1), mesmo colaborador->colaborador
+// livre — fora dessa janela, a regra antiga continua valendo.
+const ringRecadoGrants = new Map(); // "callerKey->recipientKey" -> expira em ms
+const RING_RECADO_GRANT_MS = 10 * 60 * 1000;
+// ---------- quase ao vivo (v1.5.0) ----------
+// O destino é declarado pelo remetente, mas quem resolve e isola é
+// o servidor, com as mesmas regras da mensagem gravada:
+// - general: todos os outros (quem está em chamada não ouve os
+//   pedaços; recebe só a mensagem final, como pendente normal);
+// - private: central<->colaborador (colaborador só p/ a central,
+//   central p/ colaborador pelo nome, online ou offline);
+// - group: selecionados ONLINE pelo nome (isolamento total: só os
+//   recipientKeys veem a mensagem final; selecionado ocupado não
+//   ouve os pedaços, mas continua destinatário da mensagem).
+function resolveNearLiveDestination(sender, destination) {
+  const err = (code, message) => ({ error: { code, message } });
+  if (userCall.has(sender.id))
+    return err("sender_busy",
+      "você está em uma chamada; quase ao vivo é do modo mensagem, fora de chamada");
+  const freeOnlineIds = (ids) => ids.filter((id) =>
+    id !== sender.id && presence.has(id) && !userCall.has(id));
+  if (destination.scope === "general") {
+    return { scope: "general", recipient: null, recipientNormalized: null,
+      recipientRole: null, recipientKeys: null, recipients: [],
+      recipientIds: freeOnlineIds([...presence.keys()]) };
+  }
+  if (destination.scope === "private") {
+    const toRaw = String(destination.to || "").trim()
+      .replace(/\s+/g, " ").slice(0, 30);
+    const toNormalized = normalizeName(toRaw);
+    if (sender.role === "collaborator") {
+      if (toNormalized && !["operator", "central"].includes(toNormalized))
+        return err("private_recipient_not_allowed",
+          "mensagem privada é só central<->colaborador: use scope general, " +
+          "group com selecionados ou to=operator para falar com a central");
+      const operatorIds = [...presence.entries()]
+        .filter(([id, p]) => p.role === "operator").map(([id]) => id);
+      return { scope: "private", recipient: "Central",
+        recipientNormalized: null, recipientRole: "operator",
+        recipientKeys: null, recipients: [],
+        recipientIds: freeOnlineIds(operatorIds) };
+    }
+    // Central -> colaborador pelo nome (online ou offline, como a
+    // mensagem privada gravada; offline recebe a final na fila).
+    if (!toNormalized)
+      return err("invalid_recipient",
+        "informe destination.to com o nome do colaborador");
+    if (["operator", "central", "general", "geral", "all"].includes(toNormalized) ||
+        toNormalized === sender.normalized)
+      return err("invalid_recipient",
+        "a central não envia mensagem privada para si mesma nem para o geral");
+    const ids = [...presence.entries()]
+      .filter(([, p]) => p.role === "collaborator" &&
+        normalizeName(p.name) === toNormalized)
+      .map(([id]) => id);
+    return { scope: "private", recipient: toRaw,
+      recipientNormalized: toNormalized, recipientRole: "collaborator",
+      recipientKeys: null, recipients: [],
+      recipientIds: freeOnlineIds(ids) };
+  }
+  // group: participantes selecionados online, pelo nome.
+  const participants = destination.participants;
+  if (!Array.isArray(participants) || !participants.length ||
+      participants.length > 50 ||
+      participants.some((n) => typeof n !== "string" || !n.trim()))
+    return err("invalid_participants",
+      "destination.participants deve ser uma lista de nomes de pessoas online");
+  const byKey = new Map(); // identityKey -> { name, role, normalized, key, ids }
+  for (const rawName of participants) {
+    const wanted = normalizeName(rawName);
+    const matches = new Map();
+    for (const [id, p] of presence) {
+      const normalized = normalizeName(p.name);
+      const hit = (wanted === "operator" || wanted === "central")
+        ? p.role === "operator" : normalized === wanted;
+      if (!hit) continue;
+      const key = identityKey(p.role, normalized);
+      if (key === sender.key) continue; // remetente não é destinatário
+      const entry = matches.get(key) ||
+        { name: p.name, role: p.role, normalized, key, ids: [] };
+      entry.ids.push(id);
+      matches.set(key, entry);
+    }
+    if (!matches.size)
+      return err("participant_offline",
+        `"${String(rawName).trim().slice(0, 30)}" não está online; ` +
+        "grupo do quase ao vivo é de selecionados online");
+    if (matches.size > 1)
+      return err("ambiguous_participant",
+        `mais de uma identidade online com o nome "${String(rawName).trim().slice(0, 30)}"`);
+    const [entry] = matches.values();
+    if (!byKey.has(entry.key)) byKey.set(entry.key, entry);
+  }
+  if (!byKey.size)
+    return err("invalid_participants",
+      "selecione pelo menos uma pessoa online (além de você)");
+  const recipients = [...byKey.values()].map(({ ids, ...rest }) => rest);
+  return { scope: "group", recipient: null, recipientNormalized: null,
+    recipientRole: null,
+    recipientKeys: recipients.map((r) => r.key), recipients,
+    recipientIds: freeOnlineIds(
+      [...byKey.values()].flatMap((entry) => entry.ids)) };
+}
+
+// Fim do quase ao vivo: monta o WAV dos pedaços e cria a mensagem
+// NORMAL no histórico — mesmas regras da gravada (validade de
+// autoplay de 2 h, TTL do áudio, fila offline, receipts por
+// destinatário, replay, cancelamento enquanto ninguém ouviu).
+// Quem ouviu os pedaços já entra com receipt delivered; confirma
+// played pela API existente ao terminar de tocar, e o cliente
+// suprime o autoplay duplicado pelo messageId/nearLiveTxId.
+function createNearLiveMessage(session, pcm) {
+  const id = crypto.randomUUID();
+  const file = `${id}.wav`; // nome gerado pelo servidor
+  const wav = Buffer.concat([audit.wavHeader(pcm.length), pcm]);
+  fs.mkdirSync(store.MESSAGES_DIR, { recursive: true });
+  fs.writeFileSync(path.join(store.MESSAGES_DIR, file), wav);
+  const now = new Date();
+  const receipts = {};
+  for (const [key, who] of session.heardKeys)
+    receipts[key] = { name: who.name, role: who.role,
+      deliveredAt: now.toISOString(), playedAt: null };
+  const durationSec = Math.round((pcm.length / 32000) * 10) / 10;
+  const message = store.addMessage({
+    id,
+    kind: "message",
+    recado: false,
+    scope: session.scope,
+    sender: { id: session.sender.id, name: session.sender.name,
+      role: session.sender.role, normalized: session.sender.normalized },
+    recipient: session.recipient,
+    recipientNormalized: session.recipientNormalized,
+    recipientRole: session.recipientRole,
+    recipientKeys: session.recipientKeys,
+    recipients: session.recipients,
+    nearLive: true,
+    nearLiveTxId: session.txId,
+    durationSec,
+    receipts,
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + voiceTtlMs()).toISOString(),
+    sizeBytes: wav.length,
+    mime: "audio/wav",
+    status: aggregateStatus({ receipts }),
+    deliveredAt: Object.keys(receipts).length ? now.toISOString() : null,
+    playedAt: null, cancelledAt: null, expiredAt: null,
+    file,
+  });
+  if (session.recipientRole === "collaborator" && session.recipientNormalized)
+    store.upsertKnownName(session.recipient, session.recipientNormalized, null);
+  appendMessageAudit({
+    type: "near-live-message", startedAt: now.toISOString(),
+    messageId: id, kind: "message", scope: session.scope,
+    sender: { name: session.sender.name, role: session.sender.role },
+    recipient: session.scope === "group"
+      ? { names: session.recipients.map((r) => r.name) }
+      : { name: session.recipient, role: session.recipientRole },
+    heardNearLive: [...session.heardKeys.values()].map((w) => w.name),
+    durationSec, createdAt: now.toISOString(),
+  });
+  // Evento normal de mensagem pendente p/ destinatários online
+  // (inclusive quem ouviu os pedaços: o cliente suprime o autoplay
+  // duplicado pelo messageId/nearLiveTxId; quem não declarou a
+  // capacidade ou estava offline recebe como mensagem comum).
+  const onlineTargets = onlineRecipientIds(message);
+  if (onlineTargets.length)
+    pushEvent("voice-message-pending",
+      { message: messageSummaryFor(message, identityOf(onlineTargets[0])) },
+      { to: onlineTargets });
+  pushMessageStatus(message);
+  const senderIdentity = identityOf(session.sender.id) || {
+    id: session.sender.id, name: session.sender.name,
+    role: session.sender.role, normalized: session.sender.normalized,
+    key: session.sender.key,
+  };
+  return { ...message, summary: messageSummaryFor(message, senderIdentity) };
+}
+
+const nearLive = new NearLiveManager({
+  enabled: nearLiveEnabled,
+  chunkMs: nearLiveChunkMs,
+  bufferMs: nearLiveBufferMs,
+  idleMs: nearLiveIdleMs,
+  maxSessionMs: nearLiveMaxSessionMs,
+  resolveDestination: resolveNearLiveDestination,
+  sendCapable: (userId, obj) =>
+    relay.sendJsonToUser(userId, obj, { nearLiveOnly: true }),
+  sendUser: (userId, obj) => relay.sendJsonToUser(userId, obj),
+  identityOf,
+  finalize: createNearLiveMessage,
+});
+
 // Relay de voz: o estado de floor/chamada daqui decide quem ouve;
 // o cliente nunca informa escopo (ver src/audio-relay.js).
 const relay = new AudioRelay({
   userForToken(token) {
     const userId = sessions.get(token);
-    const p = userId && presence.get(userId);
-    return p ? { id: userId, name: p.name, role: p.role } : null;
+    // Identidade completa (nome normalizado + chave): o quase ao
+    // vivo usa p/ receipts/isolamento; o relay só usa id/name/role.
+    return userId && presence.has(userId) ? identityOf(userId) : null;
+  },
+  nearLiveConfig,
+  privateCallRingConfig,
+  // Capacidade declarada no auth do WS (v1.6.0): privateCallRing
+  // fica na presença da sessão e decide se a próxima privada toca
+  // ou entra direto. nearLive continua só na conexão (relay).
+  onCapabilities(userId, capabilities) {
+    const p = presence.get(userId);
+    if (!p || !capabilities) return;
+    p.capabilities = { ...(p.capabilities || {}),
+      privateCallRing: capabilities.privateCallRing === true };
+  },
+  onNearLiveMessage(user, msg, reply) {
+    nearLive.handle(user, msg, reply);
+  },
+  onAudioDisconnect(userId) {
+    nearLive.userGone(userId);
   },
   publicUser,
   floorOf(userId) {
     const call = currentCallOf(userId);
     if (call) {
+      // Tocando (ringing) ninguém transmite: áudio só após o aceite.
+      if (call.state === "ringing") return null;
       // Dentro de chamada o áudio só sai com o floor da sessão e
       // com as chamadas ligadas — vale também no modo message.
       if (!callsEnabled() || call.speaker !== userId) return null;
@@ -777,6 +1160,8 @@ const relay = new AudioRelay({
   // modo message é o caso novo: canal aberto, mas sem sessão).
   floorRejectionReason(userId) {
     const call = currentCallOf(userId);
+    if (call && call.state === "ringing")
+      return "chamada privada tocando (áudio só após o aceite)";
     if (call) return callsEnabled()
       ? "sem floor na chamada" : "chamadas desligadas (SENTINELA_CALLS=0)";
     return liveEnabled()
@@ -788,7 +1173,8 @@ const relay = new AudioRelay({
     // grupo = outros participantes; individual/privado = só o par.
     if (floor.callId) {
       const call = calls.get(floor.callId);
-      if (!call || !call.participants.has(userId)) return [];
+      if (!call || call.state === "ringing" ||
+          !call.participants.has(userId)) return [];
       return [...call.participants.keys()].filter((id) => id !== userId);
     }
     // Geral: todos os outros que não estão em chamada.
@@ -825,7 +1211,10 @@ const waiters = new Set();  // requisições de poll aguardando
 // `to` pode ser um userId ou lista de userIds (evento privado: só o par).
 function pushEvent(type, data = {}, { to = null, except = null } = {}) {
   const recipients = to == null ? null : (Array.isArray(to) ? to : [to]);
-  const event = { seq: ++seq, ts: new Date().toISOString(), type, to: recipients, except, ...data };
+  // _to/_except internos: o payload pode ter campo próprio `to`
+  // (ex.: destinatário do toque, v1.6.0) sem quebrar o roteamento.
+  const event = { seq: ++seq, ts: new Date().toISOString(), type,
+    ...data, _to: recipients, _except: except };
   eventLog.push(event);
   if (eventLog.length > 500) eventLog.splice(0, eventLog.length - 500);
   // id: = seq, para o EventSource mandar Last-Event-ID ao reconectar
@@ -839,10 +1228,11 @@ function pushEvent(type, data = {}, { to = null, except = null } = {}) {
   for (const w of [...waiters]) w();
   return event;
 }
-function publicEvent({ to, except, ...rest }) { return rest; }
+function publicEvent({ _to, _except, ...rest }) { return rest; }
 function eventsFor(userId, cursor) {
   return eventLog
-    .filter((e) => e.seq > cursor && (!e.to || e.to.includes(userId)) && e.except !== userId)
+    .filter((e) => e.seq > cursor &&
+      (!e._to || e._to.includes(userId)) && e._except !== userId)
     .map(publicEvent);
 }
 
@@ -860,7 +1250,10 @@ function publicUser(id) {
   // busy (v1.3.0): em qualquer chamada. Não revela com quem nem os
   // participantes de chamada alheia — só o selo Ocupado.
   return p ? { id, name: p.name, role: p.role, status: statusOf(id),
-    busy: userCall.has(id), audioReady: !!p.audioReady } : null;
+    busy: userCall.has(id), audioReady: !!p.audioReady,
+    // v1.6.0 (aditivo): capacidade declarada da sessão. Não revela
+    // com quem a pessoa está (tocando ou em chamada): só o busy.
+    capabilities: { privateCallRing: !!p.capabilities?.privateCallRing } } : null;
 }
 function usersOnline() {
   // Defesa: nunca listar a mesma identidade (papel + nome
@@ -913,6 +1306,32 @@ function callSummary(call, extra = {}) {
     selectedParticipantIds: [...(call.selectedParticipantIds || [])],
     ...extra,
   };
+  // v1.6.0 (aditivo): estado da sessão. Grupo e individual legada
+  // direta nascem "active"; privada p/ quem declarou a capacidade
+  // nasce "ringing" e só vira "active" no aceite.
+  summary.state = call.state || "active";
+  summary.ringing = summary.state === "ringing";
+  if (call.type === "individual") {
+    summary.caller = participantSnapshot(call.callerId) ||
+      (call.callerId ? { id: call.callerId, name: call.callerName,
+        role: call.callerRole } : { ...call.startedBy });
+    summary.recipient = participantSnapshot(call.recipientId) ||
+      (call.recipientId ? { id: call.recipientId, name: call.recipientName,
+        role: call.recipientRole } : null);
+    summary.callerId = call.callerId || call.startedBy.id;
+    summary.recipientId = call.recipientId || null;
+    summary.priority = !!call.priority;
+    summary.priorityLevel = call.priority ? "high" : "normal";
+    if (summary.ringing || call.ringStartedAt) {
+      summary.ringStartedAt = call.ringStartedAt || call.startedAt;
+      summary.ringTimeoutMs = call.ringTimeoutMs || null;
+      summary.timeoutMs = call.ringTimeoutMs || null;
+      summary.ringExpiresAt = call.ringExpiresAt || null;
+      summary.expiresAt = call.ringExpiresAt || null;
+    }
+    if (call.acceptedAt) summary.acceptedAt = call.acceptedAt;
+    if (call.ringOutcome) summary.ringOutcome = call.ringOutcome;
+  }
   if (call.legacyPrivate) {
     // Campos legados da chamada privada central->colaborador.
     summary.operator = publicUser(call.operatorId) ||
@@ -981,6 +1400,20 @@ function persistCallLog(call, patch = {}) {
     selectedParticipantIds: [...(call.selectedParticipantIds || [])],
     participantChanges: [...(call.participantChanges || [])],
     interruptions: [...(call.interruptions || [])],
+    // v1.6.0 (auditoria do toque): estado, prioridade e desfecho
+    // ringing/accepted/rejected/timeout/cancelled/interrupted.
+    state: call.state || "active",
+    priority: !!call.priority,
+    caller: call.callerId ? { id: call.callerId, name: call.callerName,
+      role: call.callerRole } : null,
+    recipient: call.recipientId ? { id: call.recipientId,
+      name: call.recipientName, role: call.recipientRole } : null,
+    ringStartedAt: call.ringStartedAt || null,
+    ringTimeoutMs: call.ringTimeoutMs || null,
+    ringExpiresAt: call.ringExpiresAt || null,
+    acceptedAt: call.acceptedAt || null,
+    ringOutcome: call.ringOutcome || null,
+    ringEvents: [...(call.ringEvents || [])],
     ...patch,
   });
 }
@@ -1091,10 +1524,190 @@ function clearGeneralFloorFor(userIds) {
   }
 }
 
+
+// ---------- chamada privada com toque / ringing (v1.6.0) ----------
+// A sessão individual nasce "ringing" só quando o destinatário
+// declarou capabilities.privateCallRing (join/heartbeat/auth WS) e
+// o recurso está ligado. Quem chamou e quem recebe ficam ocupados
+// (userCall) durante o toque — terceiro vê só busy/Ocupado e recebe
+// target_busy, sem evento de toque nem áudio. Floor/áudio só após
+// o aceite. Sem capacidade (legado) ou com interrupção explícita
+// da central, a sessão nasce "active" e entra direto, como antes.
+function hasPrivateCallRing(userId) {
+  return privateCallRingEnabled() &&
+    !!presence.get(userId)?.capabilities?.privateCallRing;
+}
+function ringPayload(call, extra = {}) {
+  const caller = participantSnapshot(call.callerId) ||
+    { id: call.callerId, name: call.callerName, role: call.callerRole };
+  const recipient = participantSnapshot(call.recipientId) ||
+    { id: call.recipientId, name: call.recipientName, role: call.recipientRole };
+  return {
+    call: callSummary(call),
+    // sessionId é o id da sessão de chamada (mesmo de call.id);
+    // callId repetido p/ cliente que já usa esse nome.
+    sessionId: call.id, callId: call.id,
+    state: call.state || "active",
+    ringing: call.state === "ringing",
+    from: caller, caller,
+    to: recipient, target: recipient, recipient,
+    priority: !!call.priority,
+    priorityLevel: call.priority ? "high" : "normal",
+    timeoutMs: call.ringTimeoutMs || null,
+    ringTimeoutMs: call.ringTimeoutMs || null,
+    expiresAt: call.ringExpiresAt || null,
+    ringExpiresAt: call.ringExpiresAt || null,
+    ...extra,
+  };
+}
+// Auditoria do toque: ringEvents no callLog (histórico do operador)
+// + linha própria no audit.jsonl (filtrada fora das transmissões,
+// como os eventos de mensagem). Sem token/segredo.
+function recordRingEvent(call, outcome, byId = null, reason = null) {
+  const at = new Date().toISOString();
+  const by = byId ? (participantSnapshot(byId) ||
+    call.everParticipants.get(byId) || { id: byId, name: "?", role: "collaborator" }) : null;
+  call.ringEvents = call.ringEvents || [];
+  call.ringEvents.push({ at, outcome,
+    by: by ? { id: by.id, name: by.name, role: by.role } : null,
+    ...(reason ? { reason } : {}) });
+  appendMessageAudit({
+    type: `private-call-${outcome}`, startedAt: at,
+    callId: call.id, sessionId: call.id,
+    caller: { id: call.callerId, name: call.callerName, role: call.callerRole },
+    recipient: { id: call.recipientId, name: call.recipientName,
+      role: call.recipientRole },
+    priority: !!call.priority, outcome,
+    ...(reason ? { reason } : {}),
+  });
+}
+function clearRingTimer(call) {
+  if (call.ringTimer) { clearTimeout(call.ringTimer); call.ringTimer = null; }
+}
+function scheduleRingTimeout(call) {
+  clearRingTimer(call);
+  const remaining = Math.max(0,
+    Date.parse(call.ringExpiresAt) - Date.now());
+  call.ringTimer = setTimeout(() => {
+    terminateRingingCall(call, "timeout", { reason: "ring-timeout" });
+  }, remaining);
+  call.ringTimer.unref();
+}
+// Aceite (ou ativação por interrupção explícita da central):
+// libera floor/áudio e entra no fluxo de sempre (call-started p/
+// o par abrir o canal e ouvir; eventos legados se privada antiga).
+function activateRingingCall(call, { byId = null, reason = "accepted" } = {}) {
+  if (!calls.has(call.id) || call.state !== "ringing") return false;
+  clearRingTimer(call);
+  call.state = "active";
+  call.acceptedAt = new Date().toISOString();
+  call.ringOutcome = reason === "accepted" ? "accepted" : "interrupted";
+  if (!call.deliveredAt) call.deliveredAt = call.acceptedAt;
+  touchCall(call);
+  recordRingEvent(call, "accepted", byId, reason);
+  persistCallLog(call);
+  console.log(`[chamada] individual ${call.id.slice(0, 8)} aceita ` +
+    `(${call.callerName} -> ${call.recipientName}` +
+    `${call.priority ? ", prioridade da central" : ""})`);
+  const ids = callParticipantIds(call);
+  pushEvent("call-accepted",
+    ringPayload(call, { reason, canLeaveRecado: false }), { to: ids });
+  pushCallEvent("call-started", call);
+  if (call.legacyPrivate) {
+    pushEvent("private-call-incoming", { call: callSummary(call) },
+      { to: call.targetId });
+    pushEvent("private-call-started", { call: callSummary(call) },
+      { to: call.operatorId });
+  }
+  for (const id of ids) pushStatus(id);
+  return true;
+}
+// Recusa/timeout/cancelamento/interrupção do toque: encerra a
+// sessão sem nunca ter liberado áudio, avisa só o par e deixa
+// claro p/ quem chamou que dá p/ oferecer recado (reutiliza o
+// recado existente; nada é criado automaticamente).
+function terminateRingingCall(call, outcome,
+    { byId = null, reason = null, deliverPending = true,
+      deliverPendingTo = null } = {}) {
+  if (!calls.has(call.id) || call.state !== "ringing") return false;
+  clearRingTimer(call);
+  const participantIds = callParticipantIds(call);
+  const endedAt = new Date().toISOString();
+  const durationMs = Date.now() - call.startedAtMs;
+  call.state = outcome; // rejected | timeout | cancelled
+  call.ringOutcome = outcome;
+  call.speaker = null;
+  recordRingEvent(call, outcome, byId, reason || outcome);
+  calls.delete(call.id);
+  for (const id of participantIds)
+    if (userCall.get(id) === call.id) userCall.delete(id);
+  persistCallLog(call, {
+    endedAt, endReason: reason || outcome, durationMs,
+    finalParticipants: participantIds.map((id) => {
+      const u = call.participants.get(id);
+      return { id: u.id, name: u.name, role: u.role };
+    }),
+  });
+  console.log(`[chamada] individual ${call.id.slice(0, 8)} ${outcome} ` +
+    `(${call.callerName} -> ${call.recipientName}` +
+    `${reason ? `, ${reason}` : ""})`);
+  const offerRecado = outcome === "rejected" || outcome === "timeout" ||
+    (outcome === "cancelled" && byId !== call.callerId);
+  if (offerRecado) {
+    const callerKey = identityKey(call.callerRole, normalizeName(call.callerName));
+    const recipientKey = identityKey(call.recipientRole,
+      normalizeName(call.recipientName));
+    ringRecadoGrants.set(`${callerKey}->${recipientKey}`,
+      Date.now() + RING_RECADO_GRANT_MS);
+  }
+  const eventType = outcome === "rejected" ? "call-rejected"
+    : outcome === "timeout" ? "call-timeout" : "call-cancelled";
+  pushEvent(eventType, ringPayload(call, {
+    reason: reason || outcome, outcome,
+    canLeaveRecado: offerRecado, offerRecado,
+    recadoFor: offerRecado
+      ? { id: call.recipientId, name: call.recipientName,
+          role: call.recipientRole } : null,
+  }), { to: participantIds });
+  if (call.legacyPrivate)
+    pushEvent("private-call-ended",
+      { call: callSummary(call), reason: reason || outcome },
+      { to: participantIds });
+  for (const id of participantIds) pushStatus(id);
+  if (deliverPending)
+    deliverPendingAfterCall(deliverPendingTo || participantIds);
+  return true;
+}
+// Cria a individual decidindo toque x direto num lugar só:
+// toca se o destinatário declarou a capacidade; forceDirect é a
+// interrupção explícita da central (urgente/pull/join), que nunca
+// espera aceite. Prioridade indicada = quem chama é a central.
+function createIndividualCall({ starterId, targetId,
+    legacyPrivate = false, forceDirect = false }) {
+  const ringing = !forceDirect && hasPrivateCallRing(targetId);
+  return createCall({ type: "individual", starterId,
+    participantIds: [starterId, targetId], legacyPrivate,
+    operatorId: legacyPrivate ? starterId : null,
+    targetId: legacyPrivate ? targetId : null,
+    selectedParticipantIds: [starterId, targetId],
+    state: ringing ? "ringing" : "active",
+    callerId: starterId, recipientId: targetId,
+    priority: presence.get(starterId)?.role === "operator" });
+}
+
 function createCall({ type, starterId, participantIds, legacyPrivate = false,
-    operatorId = null, targetId = null, selectedParticipantIds = null }) {
+    operatorId = null, targetId = null, selectedParticipantIds = null,
+    state = "active", callerId = null, recipientId = null,
+    priority = false }) {
   clearGeneralFloorFor(participantIds);
   const starter = participantSnapshot(starterId);
+  const ringing = type === "individual" && state === "ringing";
+  const ringTimeoutMs = ringing ? privateCallRingTimeoutMs() : null;
+  const resolvedCallerId = type === "individual"
+    ? (callerId || starterId) : null;
+  const resolvedRecipientId = type === "individual"
+    ? (recipientId || participantIds.find((id) => id !== resolvedCallerId) || null)
+    : null;
   const call = {
     id: crypto.randomUUID(),
     type,
@@ -1113,6 +1726,25 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
     participantChanges: [],
     interruptions: [],
     lastActivityAt: Date.now(),
+    // v1.6.0: estado do toque (grupo nasce sempre "active").
+    state: ringing ? "ringing" : "active",
+    callerId: resolvedCallerId,
+    callerName: resolvedCallerId ? presence.get(resolvedCallerId)?.name : null,
+    callerRole: resolvedCallerId ? presence.get(resolvedCallerId)?.role : null,
+    recipientId: resolvedRecipientId,
+    recipientName: resolvedRecipientId
+      ? presence.get(resolvedRecipientId)?.name : null,
+    recipientRole: resolvedRecipientId
+      ? presence.get(resolvedRecipientId)?.role : null,
+    priority: type === "individual" ? !!priority : false,
+    ringStartedAt: ringing ? new Date().toISOString() : null,
+    ringTimeoutMs,
+    ringExpiresAt: ringing
+      ? new Date(Date.now() + ringTimeoutMs).toISOString() : null,
+    ringTimer: null,
+    acceptedAt: null,
+    ringOutcome: null,
+    ringEvents: [],
   };
   calls.set(call.id, call);
   for (const id of participantIds) {
@@ -1130,6 +1762,14 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
       .map((u) => ({ id: u.id, name: u.name, role: u.role })),
     selectedParticipantIds: [...call.selectedParticipantIds],
     participantChanges: [], interruptions: [],
+    state: call.state, priority: call.priority,
+    caller: call.callerId ? { id: call.callerId, name: call.callerName,
+      role: call.callerRole } : null,
+    recipient: call.recipientId ? { id: call.recipientId,
+      name: call.recipientName, role: call.recipientRole } : null,
+    ringStartedAt: call.ringStartedAt, ringTimeoutMs: call.ringTimeoutMs,
+    ringExpiresAt: call.ringExpiresAt, acceptedAt: null,
+    ringOutcome: null, ringEvents: [],
     startedAt: call.startedAt, deliveredAt: null,
     endedAt: null, endReason: null, durationMs: null,
   };
@@ -1140,12 +1780,27 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
   store.appendCallLog(logEntry);
   logCallReadiness(call,
     `iniciada por ${starter.name} com ${call.participants.size} participante(s)`);
-  // Todos os participantes entram ouvindo automaticamente (cliente
-  // abre o WS de áudio ao receber call-started e confirma pronto).
-  pushCallEvent("call-started", call);
-  if (legacyPrivate) {
-    pushEvent("private-call-incoming", { call: callSummary(call) }, { to: targetId });
-    pushEvent("private-call-started", { call: callSummary(call) }, { to: operatorId });
+  if (ringing) {
+    // Tocando: destinatário recebe o toque (aceitar/recusar), quem
+    // chamou vê "chamando". NENHUM call-started/private-incoming
+    // antes do aceite — ninguém entra ouvindo muda.
+    recordRingEvent(call, "ringing", starterId, "ringing");
+    persistCallLog(call);
+    scheduleRingTimeout(call);
+    console.log(`[chamada] individual ${call.id.slice(0, 8)} tocando ` +
+      `(${call.callerName} -> ${call.recipientName}` +
+      `${call.priority ? ", prioridade da central" : ""}, ` +
+      `timeout ${ringTimeoutMs} ms)`);
+    pushEvent("call-ringing", ringPayload(call), { to: call.recipientId });
+    pushEvent("call-ringing-state", ringPayload(call), { to: call.callerId });
+  } else {
+    // Todos os participantes entram ouvindo automaticamente
+    // (cliente abre o WS de áudio ao receber call-started).
+    pushCallEvent("call-started", call);
+    if (legacyPrivate) {
+      pushEvent("private-call-incoming", { call: callSummary(call) }, { to: targetId });
+      pushEvent("private-call-started", { call: callSummary(call) }, { to: operatorId });
+    }
   }
   for (const id of callParticipantIds(call)) pushStatus(id);
   return call;
@@ -1153,6 +1808,15 @@ function createCall({ type, starterId, participantIds, legacyPrivate = false,
 
 function endCall(call, reason = "ended", { deliverPendingTo = null } = {}) {
   if (!calls.has(call.id)) return;
+  // Tocando não "encerra" como chamada ativa: vira o desfecho do
+  // toque (timeout/cancelled), sem call-ended e sem áudio liberado.
+  if (call.state === "ringing") {
+    terminateRingingCall(call,
+      reason === "timeout" ? "timeout" : "cancelled",
+      { reason, deliverPendingTo });
+    return;
+  }
+  clearRingTimer(call);
   if (call.speaker) relay.endTransmission(call.speaker, "call-ended");
   call.speaker = null;
   const participantIds = callParticipantIds(call);
@@ -1192,6 +1856,20 @@ function endCall(call, reason = "ended", { deliverPendingTo = null } = {}) {
 function leaveCall(call, userId, reason = "left",
     { byId = null, deliverPending = true } = {}) {
   if (!call.participants.has(userId)) return { ended: false };
+  // Sair enquanto toca: destinatário saindo = recusou; quem chamou
+  // saindo = cancelou; puxado pela central = cancelado/interrompido.
+  if (call.state === "ringing") {
+    const outcome = reason === "interrupted" ? "cancelled"
+      : userId === call.recipientId ? "rejected" : "cancelled";
+    terminateRingingCall(call, outcome,
+      { byId: byId || userId, reason,
+        // Quem está saindo/sendo puxado não recebe recado agora;
+        // o outro lado, que ficou livre, recebe.
+        deliverPendingTo: deliverPending
+          ? callParticipantIds(call)
+          : callParticipantIds(call).filter((id) => id !== userId) });
+    return { ended: true };
+  }
   if (call.type === "individual") {
     recordParticipantChange(call, "removed", userId, byId || userId, reason);
     const others = callParticipantIds(call).filter((id) => id !== userId);
@@ -1299,6 +1977,12 @@ function operatorJoinCall(operatorId, targetId, destCall) {
   }
   const entry = interruptionEntry(operatorId, targetId, fromCallId, destCall.id, "join");
   recordInterruption([own && fromCallId ? own : null, destCall], entry);
+  // Interrupção explícita da central continua direta: se o destino
+  // ainda estava tocando, ativa na hora (sem esperar aceite) e só
+  // então a central entra. O par recebe call-accepted + o aviso
+  // call-interrupted abaixo — nunca entra muda.
+  if (destCall.state === "ringing" && !destCall.participants.has(operatorId))
+    activateRingingCall(destCall, { byId: operatorId, reason: "operator-join" });
   addCallParticipant(destCall, operatorId, { byId: operatorId, reason: "operator-join" });
   pushCallEvent("call-started", destCall, {}, [operatorId]);
   pushCallEvent("call-updated", destCall, {},
@@ -1330,11 +2014,10 @@ function pullToNewIndividual(operatorId, targetId, { legacyPrivate = false } = {
   if (fromCall)
     involvedIds = detachFromCurrentCall(targetId,
       { byId: operatorId, reason: "interrupted" }).involvedIds;
-  const call = createCall({ type: "individual", starterId: operatorId,
-    participantIds: [operatorId, targetId], legacyPrivate,
-    operatorId: legacyPrivate ? operatorId : null,
-    targetId: legacyPrivate ? targetId : null,
-    selectedParticipantIds: [operatorId, targetId] });
+  // Puxar é interrupção explícita: direto, sem tocar (mesmo se o
+  // alvo declarou privateCallRing).
+  const call = createIndividualCall({ starterId: operatorId, targetId,
+    legacyPrivate, forceDirect: true });
   if (fromCall) {
     const entry = interruptionEntry(operatorId, targetId, fromCallId, call.id, "pull");
     recordInterruption([fromCall, call], entry);
@@ -1352,6 +2035,7 @@ function pullToNewIndividual(operatorId, targetId, { legacyPrivate = false } = {
 // falando, encerrando a transmissão dele); os outros só com o floor
 // livre. Retorna true se concedeu.
 function grantCallFloor(call, userId) {
+  if (call.state === "ringing") return false; // áudio só após aceite
   touchCall(call);
   const isOperator = presence.get(userId)?.role === "operator";
   if (call.speaker && call.speaker !== userId && !isOperator) return false;
@@ -1409,12 +2093,18 @@ function replaceSameIdentitySessions(newId) {
       if (call.startedBy?.id === oldId) call.startedBy = snapshot;
       if (call.operatorId === oldId) call.operatorId = newId;
       if (call.targetId === oldId) call.targetId = newId;
+      if (call.callerId === oldId) call.callerId = newId;
+      if (call.recipientId === oldId) call.recipientId = newId;
       if (call.speaker === oldId) call.speaker = null; // floor não migra
       userCall.delete(oldId);
       userCall.set(newId, call.id);
       recordParticipantChange(call, "added", newId, newId, "session-replaced");
       persistCallLog(call);
     }
+    // Capacidade declarada sobrevive à reconexão da mesma
+    // identidade (a sessão nova pode ainda não ter declarado).
+    if (p.capabilities?.privateCallRing)
+      me.capabilities = { ...(me.capabilities || {}), privateCallRing: true };
     if (speaker === oldId) speaker = null;
     relay.userGone(oldId);
     for (const res of p.sse) { try { res.end(); } catch {} }
@@ -1424,6 +2114,15 @@ function replaceSameIdentitySessions(newId) {
     console.log(`[presença] ${me.name} (${me.role}) reconectou: ` +
       `sessão antiga substituída, sem duplicar na sala`);
   }
+  // Reconectou tocando: reenvia o toque/estado p/ a sessão nova
+  // (o timer continua o mesmo; não reinicia o timeout).
+  const ringingCall = currentCallOf(newId);
+  if (replaced.length && ringingCall?.state === "ringing") {
+    if (ringingCall.recipientId === newId)
+      pushEvent("call-ringing", ringPayload(ringingCall), { to: newId });
+    else if (ringingCall.callerId === newId)
+      pushEvent("call-ringing-state", ringPayload(ringingCall), { to: newId });
+  }
   return replaced;
 }
 
@@ -1432,16 +2131,11 @@ function removeUser(userId, reason = "left") {
   if (!p) return;
   const call = currentCallOf(userId);
   // Chamada primeiro (encerra transmissão/floor com a presença ainda
-  // válida p/ os resumos), depois fecha o canal de áudio.
-  if (call) {
-    if (call.type === "group")
-      leaveCall(call, userId, "peer-left", { deliverPending: false });
-    else
-      endCall(call, "peer-left", {
-        deliverPendingTo: callParticipantIds(call).filter((id) => id !== userId),
-      });
-  }
+  // válida p/ os resumos), depois fecha o canal de áudio. Tocando:
+  // destinatário que some = recusada; quem chamou some = cancelada.
+  if (call) leaveCall(call, userId, "peer-left", { deliverPending: false });
   relay.userGone(userId); // encerra transmissão e fecha o canal de áudio
+  nearLive.userGone(userId); // cancela quase ao vivo dele, se houver
   presence.delete(userId);
   for (const [token, id] of sessions) if (id === userId) sessions.delete(token);
   if (speaker === userId) { speaker = null; pushEvent("floor", { speaker: null }); }
@@ -1455,8 +2149,15 @@ setInterval(() => {
     if (p.sse.size || relay.hasConnection(id)) p.lastSeen = now; // SSE/áudio aberto = presente
     else if (now - p.lastSeen > STALE_MS) removeUser(id, "timeout");
   }
-  for (const call of [...calls.values()])
+  for (const call of [...calls.values()]) {
+    if (call.state === "ringing") {
+      // O timer próprio manda; isto é só rede de segurança.
+      if (Date.parse(call.ringExpiresAt) <= now)
+        terminateRingingCall(call, "timeout", { reason: "ring-timeout" });
+      continue;
+    }
     if (now - call.lastActivityAt > privateTimeoutMs()) endCall(call, "timeout");
+  }
   sweepMessages(); // expira mensagens de voz vencidas (apaga o áudio)
   audit.sweepRecordings(); // retenção das gravações (no máx. 1x/hora)
 }, 1000).unref();
@@ -1540,7 +2241,8 @@ const server = http.createServer(async (req, res) => {
   if (route === "GET /api/v1/health")
     return send(res, 200, { ok: true, version: VERSION,
       protocolVersion: PROTOCOL_VERSION, communicationMode: communicationMode(),
-      callsEnabled: callsEnabled() });
+      callsEnabled: callsEnabled(), nearLiveEnabled: nearLiveEnabled(),
+      privateCallRingEnabled: privateCallRingEnabled() });
 
   // Configuração para qualquer cliente: modo de comunicação, features,
   // limites e orientações (contrato dirigido pelo servidor). O cliente
@@ -1590,7 +2292,12 @@ const server = http.createServer(async (req, res) => {
     const state = store.upsertUser({ id, name: clean, role: userRole, lastSeen: new Date().toISOString() });
     sessions.set(token, id);
     presence.set(id, { name: clean, role: userRole, lastSeen: Date.now(),
-      sse: new Set(), audioReady: false });
+      sse: new Set(), audioReady: false,
+      // v1.6.0: capacidade declarada na entrada (também vale no
+      // heartbeat e no auth do WS). Sem declarar = legado direto.
+      capabilities: { privateCallRing:
+        body.capabilities?.privateCallRing === true ||
+        body.privateCallRing === true } });
     // Mesma identidade já na sala (reconexão, app reaberto, outra
     // aba): a sessão nova substitui a antiga — sem duplicar.
     const replacedIds = replaceSameIdentitySessions(id);
@@ -1628,6 +2335,8 @@ const server = http.createServer(async (req, res) => {
       speaker,
       privateCall: legacyPrivateSummary(currentCallOf(id)),
       call: callSummary(currentCallOf(id)),
+      ringingCall: currentCallOf(id)?.state === "ringing"
+        ? ringPayload(currentCallOf(id)) : null,
       pendingMessages,
       expiredSummary,
       cursor: seq,
@@ -1645,15 +2354,30 @@ const server = http.createServer(async (req, res) => {
   const myRole = me ? presence.get(me).role : null;
 
   if (route === "POST /api/v1/leave") { removeUser(me); return send(res, 200, { ok: true }); }
-  if (route === "POST /api/v1/heartbeat")
+  if (route === "POST /api/v1/heartbeat") {
+    // Presença também declara capacidade (v1.6.0): cliente que só
+    // descobre o recurso depois do join pode ligar o toque aqui.
+    const body = await readBody(req).catch(() => ({}));
+    if (body && (body.capabilities?.privateCallRing !== undefined ||
+        body.privateCallRing !== undefined)) {
+      const p = presence.get(me);
+      p.capabilities = { ...(p.capabilities || {}),
+        privateCallRing: body.capabilities?.privateCallRing === true ||
+          body.privateCallRing === true };
+    }
     return send(res, 200, { ok: true, speaker, status: statusOf(me),
       privateCall: legacyPrivateSummary(currentCallOf(me)),
       call: callSummary(currentCallOf(me)),
+      ringingCall: currentCallOf(me)?.state === "ringing"
+        ? ringPayload(currentCallOf(me)) : null,
       communicationMode: communicationMode() });
+  }
   if (route === "GET /api/v1/presence")
     return send(res, 200, { online: usersOnline(), speaker, me: publicUser(me),
       privateCall: legacyPrivateSummary(currentCallOf(me)),
       call: callSummary(currentCallOf(me)),
+      ringingCall: currentCallOf(me)?.state === "ringing"
+        ? ringPayload(currentCallOf(me)) : null,
       communicationMode: communicationMode() });
   if (route === "GET /api/v1/ptt") {
     const call = currentCallOf(me);
@@ -1689,6 +2413,8 @@ const server = http.createServer(async (req, res) => {
     res.write(`id: ${seq}\ndata: ${JSON.stringify({ seq, type: "connected", speaker,
       privateCall: legacyPrivateSummary(currentCallOf(me)),
       call: callSummary(currentCallOf(me)),
+      ringingCall: currentCallOf(me)?.state === "ringing"
+        ? ringPayload(currentCallOf(me)) : null,
       communicationMode: communicationMode(),
       config: configSnapshot(clientProtocolVersion(req, url)),
       pendingMessages: pendingMessagesForIdentity(identityOf(me)),
@@ -1729,6 +2455,12 @@ const server = http.createServer(async (req, res) => {
     call: callSummary(call), busyParticipants, unavailableParticipantIds,
     canLeaveRecado: busyParticipants.length > 0, ...extra,
   });
+  // Resposta da individual: tocando vem com state/sessionId/timeout
+  // claros p/ quem chamou mostrar "Chamando..."; direta é a de antes.
+  const individualResponse = (call, extra = {}) => call.state === "ringing"
+    ? { ...ringPayload(call), ringing: true, canLeaveRecado: false, ...extra }
+    : { call: callSummary(call), state: "active", ringing: false,
+        sessionId: call.id, callId: call.id, ...extra };
 
   if (route === "POST /api/v1/calls/group") {
     const body = await readBody(req);
@@ -1846,11 +2578,11 @@ const server = http.createServer(async (req, res) => {
     if (mine && targetCall && mine.id === targetCall.id) {
       if (isOperator && urgent && mine.type === "group") {
         const call = pullToNewIndividual(me, targetId);
-        return send(res, 201, { call: callSummary(call),
-          interrupted: true, mode: "pull" });
+        return send(res, 201, individualResponse(call,
+          { interrupted: true, mode: "pull" }));
       }
-      return send(res, 200, { call: callSummary(mine),
-        interrupted: false, mode: "already" });
+      return send(res, 200, individualResponse(mine,
+        { interrupted: false, mode: "already" }));
     }
 
     if (targetCall) {
@@ -1871,23 +2603,23 @@ const server = http.createServer(async (req, res) => {
       }
       if (urgent) {
         const call = pullToNewIndividual(me, targetId);
-        return send(res, 201, { call: callSummary(call),
-          interrupted: true, mode: "pull" });
+        return send(res, 201, individualResponse(call,
+          { interrupted: true, mode: "pull" }));
       }
       // Central sem urgência: ENTRA na chamada atual do alvo.
       operatorJoinCall(me, targetId, targetCall);
-      return send(res, 200, { call: callSummary(targetCall),
-        interrupted: true, mode: "join" });
+      return send(res, 200, individualResponse(targetCall,
+        { interrupted: true, mode: "join" }));
     }
 
     // Alvo livre.
     if (mine) {
       if (isOperator && urgent) {
         detachFromCurrentCall(me, { byId: me, reason: "interrupted" });
-        const call = createCall({ type: "individual", starterId: me,
-          participantIds: [me, targetId] });
-        return send(res, 201, { call: callSummary(call),
-          interrupted: true, mode: "urgent" });
+        const call = createIndividualCall({ starterId: me, targetId,
+          forceDirect: true });
+        return send(res, 201, individualResponse(call,
+          { interrupted: true, mode: "urgent" }));
       }
       return fail(res, 409, "caller_busy",
         mine.type === "individual"
@@ -1895,9 +2627,47 @@ const server = http.createServer(async (req, res) => {
           : "você já está em uma chamada em grupo; saia dela antes de chamar individual",
         { call: callSummary(mine) });
     }
-    const call = createCall({ type: "individual", starterId: me,
-      participantIds: [me, targetId] });
-    return send(res, 201, { call: callSummary(call) });
+    // Livre: toca se o destinatário declarou privateCallRing
+    // (central com prioridade indicada); legado entra direto.
+    const call = createIndividualCall({ starterId: me, targetId });
+    return send(res, 201, individualResponse(call));
+  }
+
+  // Aceitar / recusar / cancelar a privada que está tocando
+  // (v1.6.0). Só o destinatário aceita/recusa; só quem chamou
+  // cancela. Terceiro não resolve toque alheio.
+  const ringMatch = url.pathname.match(
+    /^\/api\/v1\/calls\/([^/]+)\/(?:ringing\/)?(accept|reject|cancel)$/);
+  if (req.method === "POST" && ringMatch) {
+    await readBody(req);
+    const call = calls.get(ringMatch[1]);
+    if (!call) return fail(res, 404, "call_not_found",
+      "chamada não encontrada ou já resolvida/encerrada");
+    if (call.state !== "ringing")
+      return fail(res, 409, "call_not_ringing",
+        "esta chamada não está tocando", { call: callSummary(call) });
+    const action = ringMatch[2];
+    if (action === "accept") {
+      if (me !== call.recipientId)
+        return fail(res, 403, "recipient_only",
+          "só quem recebeu a chamada pode aceitar");
+      activateRingingCall(call, { byId: me, reason: "accepted" });
+      return send(res, 200, { ok: true, ...individualResponse(call) });
+    }
+    if (action === "reject") {
+      if (me !== call.recipientId)
+        return fail(res, 403, "recipient_only",
+          "só quem recebeu a chamada pode recusar");
+      terminateRingingCall(call, "rejected", { byId: me, reason: "rejected" });
+      return send(res, 200, { ok: true, ...ringPayload(call),
+        canLeaveRecado: false, offerRecado: false });
+    }
+    if (me !== call.callerId)
+      return fail(res, 403, "caller_only",
+        "só quem chamou pode cancelar enquanto toca");
+    terminateRingingCall(call, "cancelled", { byId: me, reason: "cancelled" });
+    return send(res, 200, { ok: true, ...ringPayload(call),
+      canLeaveRecado: false, offerRecado: false });
   }
 
   // Gerenciar participantes do grupo: só quem iniciou ou a central
@@ -1984,22 +2754,25 @@ const server = http.createServer(async (req, res) => {
     const targetCall = currentCallOf(targetId);
     if (mine && targetCall && mine.id === targetCall.id &&
         mine.type === "individual" && mine.legacyPrivate)
-      return send(res, 200, { call: callSummary(mine),
-        interrupted: false, mode: "already" });
+      return send(res, 200, individualResponse(mine,
+        { interrupted: false, mode: "already" }));
     if (targetCall) {
       const call = pullToNewIndividual(me, targetId, { legacyPrivate: true });
-      return send(res, 201, { call: callSummary(call),
-        interrupted: true, mode: "pull" });
+      return send(res, 201, individualResponse(call,
+        { interrupted: true, mode: "pull" }));
     }
     if (userCall.has(me)) return fail(res, 409, "operator_busy", "você já está em uma chamada");
-    const call = createCall({ type: "individual", starterId: me,
-      participantIds: [me, targetId], legacyPrivate: true,
-      operatorId: me, targetId });
-    return send(res, 201, { call: callSummary(call) });
+    // Alvo livre: toca com prioridade se declarou a capacidade;
+    // legado entra direto. Ocupado (acima) continua puxando direto.
+    const call = createIndividualCall({ starterId: me, targetId,
+      legacyPrivate: true });
+    return send(res, 201, individualResponse(call));
   }
 
   if (route === "GET /api/v1/calls/current")
-    return send(res, 200, { call: callSummary(currentCallOf(me)) });
+    return send(res, 200, { call: callSummary(currentCallOf(me)),
+      ringingCall: currentCallOf(me)?.state === "ringing"
+        ? ringPayload(currentCallOf(me)) : null });
 
   // Histórico de chamadas (quem iniciou, tipo, participantes,
   // início/fim/duração; sem áudio). Somente operador, como antes.
@@ -2028,6 +2801,16 @@ const server = http.createServer(async (req, res) => {
           isParticipant
             ? "só quem iniciou a chamada em grupo (ou a central) encerra para todos; use /leave para sair"
             : "você não participa desta chamada");
+      if (call.state === "ringing") {
+        // Encerrar tocando = recusar (destinatário), cancelar
+        // (quem chamou) ou interromper (central terceira).
+        const outcome = me === call.recipientId ? "rejected" : "cancelled";
+        terminateRingingCall(call, outcome, { byId: me,
+          reason: me === call.recipientId ? "rejected"
+            : me === call.callerId ? "cancelled" : "ended-by-operator" });
+        return send(res, 200, { ok: true, state: outcome,
+          sessionId: call.id, callId: call.id });
+      }
       const reason = call.legacyPrivate
         ? (me === call.operatorId ? "operator-ended" : "target-ended")
         : myRole === "operator" && call.startedBy.id !== me
@@ -2040,8 +2823,10 @@ const server = http.createServer(async (req, res) => {
       return fail(res, 403, "not_participant", "você não participa desta chamada");
 
     if (action === "leave") {
+      const wasRinging = call.state === "ringing";
       const { ended } = leaveCall(call, me, "left");
       return send(res, 200, { ok: true, ended,
+        ...(wasRinging ? { state: call.state, sessionId: call.id } : {}),
         call: ended ? null : callSummary(call) });
     }
     if (action === "delivered") {
@@ -2052,10 +2837,18 @@ const server = http.createServer(async (req, res) => {
       if (!call.deliveredAt) {
         call.deliveredAt = new Date().toISOString();
         store.updateCallLog(call.id, { deliveredAt: call.deliveredAt });
-        if (call.legacyPrivate)
-          pushEvent("private-call-delivered", { call: callSummary(call) },
-            { to: call.operatorId });
-        pushCallEvent("call-updated", call);
+        if (call.state === "ringing") {
+          // Tocando: entregue != aceita. Só avisa quem chamou que
+          // o toque chegou; áudio continua bloqueado até aceitar.
+          pushEvent("call-ringing-state",
+            ringPayload(call, { deliveredAt: call.deliveredAt }),
+            { to: call.callerId });
+        } else {
+          if (call.legacyPrivate)
+            pushEvent("private-call-delivered", { call: callSummary(call) },
+              { to: call.operatorId });
+          pushCallEvent("call-updated", call);
+        }
       }
       touchCall(call);
       return send(res, 200, { ok: true, call: callSummary(call) });
@@ -2069,6 +2862,10 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { granted: false, scope, callId: call.id,
           speaker: call.speaker, code: "calls_disabled",
           communicationMode: communicationMode() });
+      if (call.state === "ringing")
+        return send(res, 200, { granted: false, scope, callId: call.id,
+          speaker: null, code: "call_ringing", state: "ringing",
+          sessionId: call.id });
       const granted = grantCallFloor(call, me);
       return send(res, 200, { granted, scope, callId: call.id, speaker: call.speaker });
     }
@@ -2128,11 +2925,13 @@ const server = http.createServer(async (req, res) => {
     // até sair da chamada. Fora disso, privado colaborador->
     // colaborador continua recusado como antes.
     let recadoResolved = false;
+    let ringGrantKey = null;
     if (wantsRecado) {
       const invalidRecado = () => myRole !== "operator"
         ? rejectRecipient(403, "recado_operator_only",
-          "recado só é permitido da central para um colaborador nomeado " +
-          "ou para uma pessoa online ocupada nomeada (toca ao sair da chamada)")
+          "recado só é permitido da central para um colaborador nomeado, " +
+          "para uma pessoa online ocupada nomeada (toca ao sair da chamada) " +
+          "ou logo após uma chamada recusada/sem resposta p/ aquela pessoa")
         : rejectRecipient(400, "invalid_recado_recipient",
           "recado é para uma pessoa nomeada: ?to=<nome>&recado=1 " +
           "(colaborador, ou pessoa online ocupada); não pode ser geral");
@@ -2157,7 +2956,29 @@ const server = http.createServer(async (req, res) => {
       const busyIdentities = identities.filter((entry) =>
         entry.busy && entry.key !== meIdentity.key);
       let recipient = null;
-      if (busyIdentities.length === 1 &&
+      // Janela pós-recusa/timeout do toque: só quem chamou, só p/
+      // aquela pessoa, por 10 min (consumida ao enviar o recado).
+      const grantKeyFor = (role, normalized) =>
+        `${meIdentity.key}->${identityKey(role, normalized)}`;
+      const grantValid = (role, normalized) => {
+        const key = grantKeyFor(role, normalized);
+        const until = ringRecadoGrants.get(key);
+        if (!until) return false;
+        if (until <= Date.now()) { ringRecadoGrants.delete(key); return false; }
+        return true;
+      };
+      if (identities.length === 1 &&
+          grantValid(identities[0].role, identities[0].normalized)) {
+        recipient = identities[0];
+        ringGrantKey = grantKeyFor(recipient.role, recipient.normalized);
+      } else if (!identities.length &&
+          (grantValid("collaborator", toNormalized) ||
+           grantValid("operator", toNormalized))) {
+        const role = grantValid("operator", toNormalized)
+          ? "operator" : "collaborator";
+        recipient = { name: toRaw, role, normalized: toNormalized };
+        ringGrantKey = grantKeyFor(role, toNormalized);
+      } else if (busyIdentities.length === 1 &&
           (identities.length === 1 ||
             toNormalized === "operator" || toNormalized === "central"))
         recipient = busyIdentities[0]; // recado ao ocupado nomeado
@@ -2257,6 +3078,7 @@ const server = http.createServer(async (req, res) => {
     // Nome passa a ser conhecido: dá para enviar de novo com ele offline.
     if (recipientRole === "collaborator")
       store.upsertKnownName(recipientName, recipientNormalized, null);
+    if (ringGrantKey) ringRecadoGrants.delete(ringGrantKey);
     if (wantsRecado)
       appendMessageAudit({
         type: "recado-created", startedAt: now.toISOString(),
@@ -2362,6 +3184,8 @@ const server = http.createServer(async (req, res) => {
         lines.push([
           m.id, m.createdAt, m.sender.name, m.sender.role, m.scope,
           m.scope === "general" ? "(geral)"
+            : m.scope === "group"
+              ? (m.recipients || []).map((r) => r.name).join(", ")
             : m.recipientRole === "operator" ? (m.recipient || "(central)")
             : m.recipient,
           m.durationSec ?? "", m.sizeBytes, m.status,
@@ -2590,6 +3414,10 @@ const server = http.createServer(async (req, res) => {
           return send(res, 200, { granted: false, scope, callId: call.id,
             speaker: call.speaker, code: "calls_disabled",
             communicationMode: communicationMode() });
+        if (call.state === "ringing")
+          return send(res, 200, { granted: false, scope, callId: call.id,
+            speaker: null, code: "call_ringing", state: "ringing",
+            sessionId: call.id });
         const granted = grantCallFloor(call, me);
         return send(res, 200, { granted, scope, callId: call.id, speaker: call.speaker });
       }
@@ -2637,7 +3465,8 @@ server.on("upgrade", (req, socket, head) => {
   if (!audioChannelEnabled()) {
     const body = JSON.stringify({ error: { code: "live_disabled",
       message: "canal de áudio desativado: modo mensagem sem chamadas " +
-        "(SENTINELA_MODE=message e SENTINELA_CALLS=0); leia GET /api/v1/config",
+        "e sem quase ao vivo (SENTINELA_MODE=message, SENTINELA_CALLS=0 " +
+        "e SENTINELA_NEAR_LIVE=0); leia GET /api/v1/config",
       communicationMode: communicationMode() } });
     socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n" +
       `Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);

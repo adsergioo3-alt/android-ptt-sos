@@ -13,14 +13,14 @@ const css = fs.readFileSync(path.join(root, "public", "style.css"), "utf8");
 
 test("botão FALAR retangular azul no topo, com estados verde/vermelho", () => {
   assert.match(html, /id="pttBtn"[^>]*aria-pressed="false"/);
-  assert.match(html, /id="pttLabel">TOQUE P\/ FALAR</);
-  assert.match(html, /id="pttSub">um toque liga · outro desliga</);
+  assert.match(html, /id="pttLabel">FALAR</);
+  assert.match(html, /id="pttSub">para todos · toque para gravar</);
   assert.match(html, /id="speakerBanner"/);
   assert.match(css, /#pttBtn \{[^}]*width: 100%; min-height: 84px; border-radius: 16px;/s);
   assert.match(css, /#pttBtn\.transmitting/); // verde transmitindo
   assert.match(css, /#pttBtn\.recording/);    // vermelho gravando
   assert.match(app, /"FALANDO"/);
-  assert.match(app, /"toque p\/ parar"/);
+  assert.match(app, /"toque para parar"/);
   assert.match(app, /btn\.setAttribute\("aria-pressed", on \? "true" : "false"\)/);
 });
 

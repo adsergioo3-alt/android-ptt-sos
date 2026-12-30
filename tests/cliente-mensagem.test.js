@@ -15,7 +15,7 @@ const css = fs.readFileSync(path.join(root, "public", "style.css"), "utf8");
 
 test("painel de mensagens: destino, lista e cancelar gravação", () => {
   for (const id of ["messagePanel", "messageList", "messageTo",
-    "destPrivateLabel", "messageRecordBtn", "cancelMessageBtn", "modePillText"])
+    "destPrivateLabel", "cancelMessageBtn"])
     assert.match(html, new RegExp(`id="${id}"`), id);
   assert.match(html, /name="messageDest" value="general"/);
   assert.match(html, /name="messageDest" value="private"/);
@@ -36,14 +36,14 @@ test("modo vem do servidor: config + snapshot do join + protocolo", () => {
   assert.match(app, /"X-Sentinela-Protocol": "2"/);
   assert.match(app, /protocolVersion: 2/);
   assert.match(app, /function applyModeUi\(\)/);
-  assert.match(app, /setRoomView\(mode === "live" \? "participants" : roomView\);/);
+  assert.match(app, /function setParticipantsOpen\(open\)/);
 });
 
 test("botão principal grava por toque alternado no modo message", () => {
-  assert.match(app, /if \(!currentCall && messageMode\(\)\) \{\n    logInfo\(`Mensagem: toque para/);
-  assert.match(app, /"TOQUE P\/ FALAR"/);
+  assert.match(app, /if \(!currentCall && \(messageMode\(\) \|\| recadoTarget \|\|/);
+  assert.match(app, /"FALAR"/);
   assert.match(app, /`GRAVANDO \$\{sec\}s`/);
-  assert.match(app, /toque p\/ parar e enviar/);
+  assert.match(app, /"toque para enviar"/);
   assert.match(app, /\$\("cancelMessageBtn"\)\.onclick = cancelRecording;/);
   // Mic capturado só gravando e liberado ao parar/cancelar.
   assert.match(app, /recordStream = await requestMicStream\("gravação de mensagem de voz"\)/);
@@ -51,7 +51,7 @@ test("botão principal grava por toque alternado no modo message", () => {
 });
 
 test("destino: geral, central ou colaborador; durationSec no envio", () => {
-  assert.match(app, /return \{ scope: "general", to: null, label: "Geral" \};/);
+  assert.match(app, /return \{ scope: "general", to: null, label: "todos" \};/);
   assert.match(app, /return \{ scope: "private", to: "operator", label: "Central" \};/);
   assert.match(app, /scope=general&durationSec=/);
   assert.match(app, /to=\$\{encodeURIComponent\(dest\.to\)\}&durationSec=/);

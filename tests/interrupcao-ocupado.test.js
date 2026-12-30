@@ -144,7 +144,7 @@ const pcmFrame = () => {
 
 test("config v1.3.0: features/guidance novas e busy sem revelar participantes", async () => {
   const { json } = await call("/config");
-  assert.equal(json.version, "1.4.0");
+  assert.equal(json.version, "1.6.0");
   assert.equal(json.protocolVersion, 2);
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
@@ -570,25 +570,24 @@ test("web limpa: login, sala, seleção, ocupado, mãos livres", () => {
       "manageBox", "manageList", "manageAddBtn",
       "callNoticeBox", "callNoticeText", "callNoticeActions"])
     assert.match(html, new RegExp(`id="${id}"`), id);
-  assert.match(html, /Equipe em campo/);
-  assert.match(html, /TOQUE P\/ FALAR/);
+  assert.match(html, />Colaborador</);
+  assert.match(html, /id="pttLabel">FALAR</);
   assert.match(css, /--bg: #0a1628/);          // azul-marinho
   assert.match(css, /--orange: #f97316/);      // laranja destaque
   assert.match(css, /--green: #22c55e/);       // verde livre
   assert.match(css, /#pttBtn \{[^}]*width: 100%;[^}]*border-radius: 16px;/s); // FALAR retangular no topo
-  assert.match(css, /@media \(min-width: 980px\)/);        // desktop 2 colunas
-  assert.match(app, /ENTRAR COMO CENTRAL/);
+  assert.match(html, />Central</);
   assert.match(app, /function startGroupCall\(\)/);
   assert.match(app, /participantIds/);
-  assert.match(app, /busySeal|Ocupado/);
+  assert.match(app, /"Ocupado"/);
   assert.match(app, /Entrar na chamada/);
-  assert.match(app, /Puxar urgente/);
+  assert.match(app, /Chamar urgente/);
   assert.match(app, /Deixar recado/);
   assert.match(app, /call-waiting/);
   assert.match(app, /call-interrupted/);
   assert.match(app, /function armRecado\(name\)/);
-  assert.match(app, /function setRoomView\(view\)/);
+  assert.match(app, /function setParticipantsOpen\(open\)/);
   assert.match(app, /function startHandsFree\(\)/);
   assert.match(app, /Mãos livres funciona dentro de uma chamada/);
-  assert.match(app, /Servidor online/);
+  assert.match(app, /Pronto para entrar/);
 });

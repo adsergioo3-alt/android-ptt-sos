@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.4.0
+# Sentinela XP 📻 — v1.6.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
@@ -26,14 +26,123 @@ capacidades genéricas — gravar, tocar, listar, confirmar — e descobre
 
 Contrato completo em [`docs/API.md`](docs/API.md).
 
-> **Web v1.4.0 — layout limpo:** botão **FALAR retangular grande no
-> topo** (largura total, estados gravando/falando/ouvindo claros),
-> faixa de estado fina, ações secundárias (Grupo, Mãos livres,
-> Participantes, Recado p/ central) numa linha discreta, mensagens e
-> participantes enxutos embaixo com 3 itens visíveis e rolagem
-> interna. Sem botões flutuantes, sem abas/selos duplicados. Pensado
-> p/ painel estreito (Conecta Hub) e tela larga (duas colunas).
+> **v1.5.0 (quase ao vivo) e v1.6.0 (chamada privada com toque +
+> web simples) — preparados localmente, NÃO publicados:** ver as
+> seções próprias abaixo. Nada disto está no ar ainda; o serviço em
+> produção continua na versão anterior (v1.4.0) até o Adriano
+> mandar publicar. Nenhum push/deploy foi feito nesta preparação.
+>
+> **Web v1.6.0 — uma tela só, óbvia:** estado em palavra simples
+> (Livre/Gravando/Chamando/Ocupado), botão **FALAR retangular grande
+> no topo**, no máximo **3 ações secundárias** (Chamar grupo,
+> Participantes, Recado p/ central), mensagens sempre visíveis e
+> participantes na mesma tela — listas com 3 itens e rolagem
+> interna. Sem abas, selos, duplicados ou texto técnico. Pensado
+> p/ o painel estreito do Conecta Hub.
 
+
+## Quase ao vivo (v1.5.0) — preparado localmente, não publicado
+
+Transmissão **quase ao vivo** da mensagem de voz no modo `message`:
+o botão falar captura PCM (mesmo worklet da chamada) e envia
+**pedaços numerados** pelo WebSocket `/api/v1/audio` enquanto a
+pessoa ainda fala; quem está online e declarou
+`capabilities.nearLive` no auth ouve com ~1,5 s de atraso
+(`bufferMs`), pede os pedaços que faltarem e confirma `played` ao
+terminar, sem tocar a mensagem final de novo. Ao encerrar, o
+servidor monta o WAV e cria a **mensagem normal no histórico**
+(validade de autoplay de 2 h, receipts, fila offline, replay) —
+quem não declarou a capacidade (app antigo), estava offline ou
+ocupado recebe só a mensagem final, como sempre. **Recado não usa
+quase ao vivo** (continua gravado); desligado/sem WS, o fallback é
+o caminho gravado (MediaRecorder). Destinos: **geral**, **privado
+central↔colaborador** e **grupo de selecionados online**
+(`scope: "group"` + `recipientKeys`, isolamento total — só os
+selecionados veem a mensagem). O servidor manda `enabled`/
+`chunkMs`/`bufferMs` no `/config` (`features.nearLive` e
+`capabilities`/`clientGuidance`/`audio.nearLive`); o cliente
+obedece. Desligável com `SENTINELA_NEAR_LIVE=0`
+(`SENTINELA_NEAR_LIVE_CHUNK_MS` padrão 500,
+`SENTINELA_NEAR_LIVE_BUFFER_MS` padrão 1500). Formato PCM (o que já
+existe e é confiável); Opus fica p/ depois por compatibilidade —
+motivo e protocolo completo em [`docs/API.md`](docs/API.md)
+("Quase ao vivo"). Implementação: `src/near-live.js` (protocolo/
+sessão), relay só transporta, servidor resolve destino/isolamento
+e cria a mensagem; web em `public/app.js` sem mudar o layout
+(botão retangular no topo continua). Testes em
+`tests/quase-ao-vivo.test.js`.
+
+**O que falta p/ publicar (nada foi feito ainda):**
+
+1. Adriano aprovar publicar a v1.5.0 (push/deploy são dele ou com
+   ordem explícita dele — esta preparação foi só local).
+2. Conferir as variáveis no serviço (opcionais; os padrões já
+   ligam o quase ao vivo): `SENTINELA_NEAR_LIVE`,
+   `SENTINELA_NEAR_LIVE_CHUNK_MS`, `SENTINELA_NEAR_LIVE_BUFFER_MS`.
+   P/ publicar **sem** ligar de cara, definir
+   `SENTINELA_NEAR_LIVE=0` antes do deploy e ligar depois.
+3. Android com o mesmo contrato (capacidade no auth, pedaços,
+   buffer, supressão do autoplay duplicado) — em andamento em
+   paralelo; app antigo continua funcionando sem os pedaços.
+4. Teste em aparelho real (web + Android) com a equipe antes de
+   considerar o recurso entregue: atraso percebido, rede móvel,
+   ocupado em chamada, offline recebendo a mensagem final.
+5. Depois do deploy, confirmar `/api/v1/health` na v1.5.0 e
+   `features.nearLive` no `/config` do serviço no ar.
+
+## Chamada privada com toque + web simples (v1.6.0) — preparado localmente, não publicado
+
+**Chamada privada como telefonema:** quem declara a capacidade
+`privateCallRing` (no `/join`, no heartbeat ou no auth do WebSocket)
+não entra mais direto na chamada individual/privada — o telefone
+**toca** (`state:"ringing"`, evento `call-ringing` com quem chama,
+papel, prioridade da central, `sessionId` e timeout) e o áudio/floor
+só libera depois do **aceite** (`POST /calls/{id}/accept`; recusar
+`/reject`, cancelar enquanto toca `/cancel`). Quem chamou vê
+"Chamando... aguardando aceitar" (`call-ringing-state`); recusada
+ou sem resposta (`call-rejected`/`call-timeout`, padrão 30 s —
+`PRIVATE_CALL_RING_TIMEOUT_MS`), recebe a oferta de **recado** pelo
+caminho que já existia, com janela de 10 minutos só p/ aquela
+pessoa. **Cliente antigo sem a capacidade entra direto**, como
+antes — nada quebra. Grupo continua entrando direto ouvindo (não
+toca), ocupado continua ocupado enquanto toca (terceiro não recebe
+toque nem áudio), a **central chamando pessoa livre toca com
+prioridade** (não entra muda) e a interrupção explícita dela
+(urgente/puxar/entrar em chamada existente) continua direta.
+Auditoria registra ringing/accepted/rejected/timeout/cancelled.
+`/config` segue `protocolVersion: 2`, aditivo, com
+`privateCallRing {enabled, timeoutMs}` e features. Desligável com
+`SENTINELA_PRIVATE_CALL_RING=0`. Contrato completo em
+[`docs/API.md`](docs/API.md) ("Chamada privada com toque").
+
+**Web de uma tela só, óbvia p/ operador leigo** (painel estreito do
+Conecta Hub): estado em palavra simples no topo (**Livre /
+Gravando / Chamando / Ocupado**), botão **FALAR retangular grande**
+logo abaixo, no máximo **3 ações secundárias** com nomes claros
+(**Chamar grupo**, **Participantes**, **Recado** — recado só p/
+central; colaborador vê 2) e **Mensagens** sempre visíveis com o
+destino em palavras (Todos / Central ou Uma pessoa). Participantes
+abre embaixo, na mesma tela: lista simples (3 visíveis, rolagem
+interna, igual às mensagens), **Ligar** por pessoa, mensagem/recado
+por pessoa, mãos livres e, p/ central, recado p/ quem está fora +
+histórico recolhidos. Sem abas, sem selos, sem controles duplicados
+e sem texto técnico: um botão só fala na chamada, grava a mensagem
+ou fala ao vivo conforme o contexto. Ao chamar privado mostra
+"Chamando... aguardando aceitar" com **Cancelar chamada**; ao
+receber, alerta sonoro (WebAudio) + tela **Aceitar/Recusar**;
+recusada/sem resposta oferece **Deixar recado**.
+
+**Limitações honestas:** o toque vive em memória (restart do
+servidor perde chamada tocando); o alerta da web pode não soar sem
+um gesto prévio no navegador (política de autoplay), mas a tela
+Aceitar/Recusar aparece mesmo assim; quem não declara a capacidade
+continua entrando direto; aceite pelo botão do headset depende do
+cliente Android chamar `/accept` (o Android não foi alterado nesta
+etapa). **Nada foi publicado** — sem push, sem deploy; produção
+continua na versão anterior até o Adriano mandar subir e validar
+em aparelho real. Testes: `tests/chamada-privada-toque.test.js` e
+`tests/layout-web.test.js`; prévia do painel estreito em
+`preview-web-painel-estreito-v1.6.0.png`.
 
 ## Modos de comunicação (`SENTINELA_MODE`)
 
@@ -106,19 +215,16 @@ disso, o falar é por toque (microfone só captura transmitindo).
   produção, avalie consentimento e legislação trabalhista/LGPD.
 - **Logs sem segredos**: PIN, senha da central e token de sessão nunca
   aparecem em log.
-- **Cliente web incluído** em `public/`, **com a cara do app
-  Android**: fundo azul-marinho, laranja destaque, verde livre, azul
-  no PTT; login enxuto (ícone circular, título+versão, status do
-  servidor, Colaborador/Central, ENTRAR laranja); sala PTT (topo com
-  sala/versão/nome/sair, faixa de estado do canal, mensagens em
-  cartões mais recentes no topo alternando com participantes no
-  mesmo espaço, botão circular azul **TOQUE P/ FALAR** fixo — verde
-  transmitindo, vermelho gravando — e só três ações secundárias:
-  Grupo, Mãos livres e Participantes). Seleção de grupo, gerenciar
-  participantes, ocupado/aguardando, central entrando/puxando,
-  recados, autoplay/fila/resumo e auditoria da central recolhida.
-  No computador, duas colunas mensagens+participantes. Modal de
-  logs 📋 e selo de versão vindo do servidor.
+- **Cliente web incluído** em `public/`, **uma tela só**: login
+  simples (Colaborador/Central, nome, ENTRAR), estado em palavra
+  simples, **FALAR retangular grande no topo**, até 3 ações
+  secundárias (Chamar grupo, Participantes, Recado p/ central),
+  mensagens sempre visíveis (3 + rolagem interna) com destino em
+  palavras, participantes na mesma tela com Ligar por pessoa,
+  chamada privada com toque (Aceitar/Recusar + alerta), grupo
+  selecionável, ocupado/recado, central interrompendo e quase ao
+  vivo — sem abas, selos ou controles duplicados. Versão visível
+  vinda do servidor.
 - **Sem banco de dados e sem dependências**: Node.js puro; estado em
   JSON e arquivos em `data/` (defina `SENTINELA_DATA_DIR` se quiser outro
   lugar). Em hospedagem com disco efêmero (ex.: Render free), mensagens

@@ -1,4 +1,13 @@
-// Cliente web Sentinela XP v1.3.2, com a cara do app Android
+// Cliente web Sentinela XP v1.6.0 (preparado localmente): tela
+// única simples p/ painel estreito — estado em palavra simples
+// (Livre/Gravando/Chamando/Ocupado), FALAR retangular no topo, no
+// máximo 3 ações secundárias (Chamar grupo, Participantes e, p/ a
+// central, Recado); ligar/mensagem/recado/mãos livres/histórico
+// moram dentro de Participantes ou no fluxo do momento. Chamada
+// privada toca como telefonema: quem chama vê "Chamando… aguardando
+// aceitar" com Cancelar; quem recebe ouve alerta e escolhe
+// Aceitar/Recusar (áudio só depois de aceitar). Declara
+// capabilities.privateCallRing no join e no auth do WS.
 // (login enxuto, sala PTT, mensagens/participantes): modo dirigido pelo
 // servidor (GET /config + snapshot do /join). No modo "message"
 // (padrão) o botão principal grava mensagem de voz por toque
@@ -11,6 +20,17 @@
 // 16 kHz (16-bit, mono, frames de 20 ms). O servidor valida o floor
 // e decide quem ouve (geral ou par do privado) — o cliente só envia
 // áudio enquanto transmite e toca o que recebe, automaticamente.
+//
+// Quase ao vivo (v1.5.0, preparado localmente): no modo message,
+// sem recado e com features.nearLive ligado no /config, o botão
+// falar captura PCM (mesmo worklet), envia pedaços numerados pelo
+// WS enquanto fala, mantém cópia p/ reenviar faltantes e encerra;
+// quem ouve toca com bufferMs de atraso, pede faltantes, confirma
+// played ao terminar e não toca a mensagem final de novo no
+// autoplay (supressão pelo messageId/nearLiveTxId). Recado e
+// fallback (quase ao vivo desligado/sem WS) continuam pelo
+// MediaRecorder de sempre. O canal de áudio abre no modo message
+// p/ ouvir os pedaços. Layout igual: botão retangular no topo.
 //
 // Mensagem atrasada x recado: normal velha não toca sozinha (o
 // servidor filtra a fila; aqui o resumo discreto de expiradas e a
@@ -48,8 +68,8 @@ function applyTheme(theme) {
   const nextTheme = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = nextTheme;
   const dark = nextTheme === "dark";
-  themeButton.textContent = dark ? "☀️" : "🌙";
-  themeButton.title = dark ? "Mudar para tema claro" : "Mudar para tema escuro";
+  themeButton.textContent = dark ? "Tema claro" : "Tema escuro";
+  themeButton.title = themeButton.textContent;
   themeButton.setAttribute("aria-label", themeButton.title);
   themeButton.setAttribute("aria-pressed", String(dark));
   try { localStorage.setItem("sentinela-theme", nextTheme); } catch {}
@@ -79,6 +99,8 @@ function setUser(u) {
 }
 let speaker = null;       // quem transmite no canal geral
 let currentCall = null;   // chamada atual grupo/individual (resumo do servidor)
+let outgoingRing = null;  // privada tocando p/ outra pessoa {callId,name}
+let incomingRing = null;  // privada tocando p/ mim {callId,from,priority}
 let callSpeaker = null;   // quem transmite na chamada
 let privateCall = null;   // alias legado: = currentCall quando individual legada
 let privateSpeaker = null;
@@ -144,15 +166,15 @@ $("logsCopyBtn").onclick = async () => {
   const text = logEntries.join("\n");
   try {
     await navigator.clipboard.writeText(text);
-    $("logsCopyBtn").textContent = "✅ Copiado";
+    $("logsCopyBtn").textContent = "Copiado";
   } catch {
     const ta = document.createElement("textarea");
     ta.value = text; document.body.appendChild(ta); ta.select();
-    try { document.execCommand("copy"); $("logsCopyBtn").textContent = "✅ Copiado"; }
-    catch { $("logsCopyBtn").textContent = "❌ Não copiou"; }
+    try { document.execCommand("copy"); $("logsCopyBtn").textContent = "Copiado"; }
+    catch { $("logsCopyBtn").textContent = "Não copiou"; }
     ta.remove();
   }
-  setTimeout(() => { $("logsCopyBtn").textContent = "📋 Copiar"; }, 2000);
+  setTimeout(() => { $("logsCopyBtn").textContent = "Copiar"; }, 2000);
 };
 $("logsDownloadBtn").onclick = () => {
   const blob = new Blob([logEntries.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
@@ -166,6 +188,15 @@ addEventListener("error", (e) => logError(`Erro na página: ${e.message || "desc
 addEventListener("unhandledrejection", (e) =>
   logError(`Erro não tratado: ${e.reason?.message || e.reason || "desconhecido"}`));
 logInfo("Página do Sentinela PTT carregada. Aguardando entrada na sala.");
+
+// Linha curta de orientação: só aparece quando há algo a dizer.
+// O estado principal é a faixa (Livre/Gravando/Chamando/Ocupado).
+function setStatus(text) {
+  const el = $("status");
+  if (!el) return;
+  el.textContent = text || "";
+  el.hidden = !text;
+}
 
 async function apiCall(method, path, options = {}) {
   let r;
@@ -199,10 +230,31 @@ function callsEnabled() {
     return !!(config.features.groupCall || config.features.privateCall);
   return !!config.clientGuidance?.calls?.group;
 }
-// Canal de áudio disponível: geral ao vivo OU chamadas.
+// Quase ao vivo: o servidor manda enabled/chunkMs/bufferMs no
+// /config (capabilities/clientGuidance/audio) e o cliente obedece.
+function nearLiveServerConfig() {
+  return config.capabilities?.nearLive || config.audio?.nearLive ||
+    config.clientGuidance?.nearLive || config.nearLive || {};
+}
+function nearLiveEnabled() {
+  if (config.features && "nearLive" in config.features)
+    return !!config.features.nearLive;
+  return nearLiveServerConfig().enabled === true;
+}
+function nearLiveChunkMs() {
+  const n = Number(nearLiveServerConfig().chunkMs);
+  return Number.isInteger(n) && n >= 100 && n <= 1000 ? n : 500;
+}
+function nearLiveBufferMs() {
+  const n = Number(nearLiveServerConfig().bufferMs);
+  return Number.isInteger(n) && n >= 0 && n <= 10000 ? n : 1500;
+}
+// Canal de áudio disponível: geral ao vivo, chamadas OU quase ao
+// vivo (ouvir os pedaços no modo message).
 function audioChannelEnabled() {
-  return config.features ? !!config.features.liveAudio
-    : liveEnabled() || callsEnabled();
+  return config.features
+    ? !!(config.features.liveAudio || config.features.nearLive)
+    : liveEnabled() || callsEnabled() || nearLiveEnabled();
 }
 function messageMode() { return communicationMode() === "message"; }
 
@@ -224,40 +276,35 @@ const STATUS_LABEL = { online: "Disponível", speaking: "Falando",
 function updateSpeakerBanner() {
   const banner = $("speakerBanner");
   if (!banner || !me) return;
+  // Tocando (saindo ou chegando) manda no estado.
+  if (outgoingRing || incomingRing) {
+    banner.classList.add("active");
+    banner.classList.remove("mine");
+    banner.textContent = "📞 Chamando";
+    return;
+  }
   if (currentCall) {
-    const label = currentCall.type === "group" ? "chamada em grupo" : "chamada individual";
-    banner.classList.toggle("active", Boolean(callSpeaker));
+    banner.classList.toggle("active", Boolean(callSpeaker) && callSpeaker !== me.userId);
     banner.classList.toggle("mine", callSpeaker === me.userId);
-    if (!callSpeaker)
-      banner.textContent = `📞 Em ${label} — ouvindo; toque p/ falar.`;
-    else if (callSpeaker === me.userId)
-      banner.textContent = "🟢 Você está falando na chamada — toque p/ parar.";
+    if (!callSpeaker) banner.textContent = "🟢 Livre";
+    else if (callSpeaker === me.userId) banner.textContent = "🎙️ Falando";
     else {
       const name = currentCall.participants.find((u) => u.id === callSpeaker)?.name ||
         users.get(callSpeaker)?.name || "Alguém";
-      banner.textContent = `🔊 ${name} está falando na ${label}.`;
+      banner.textContent = `🔴 Ocupado — ${name} falando`;
     }
     return;
   }
-  if (messageMode()) {
-    banner.classList.toggle("active", messageRecording);
-    banner.classList.toggle("mine", messageRecording);
-    banner.textContent = messageRecording
-      ? "🔴 Gravando mensagem — toque no botão p/ parar e enviar."
-      : "🟢 Canal livre — pronto. Mensagens que chegarem tocam sozinhas.";
+  if (messageRecording) {
+    banner.classList.add("active", "mine");
+    banner.textContent = nearLiveTx ? "🎙️ Falando" : "🔴 Gravando";
     return;
   }
-  const activeId = speaker;
-  banner.classList.toggle("active", Boolean(activeId));
-  banner.classList.toggle("mine", activeId === me.userId);
-  if (!activeId) {
-    banner.textContent = "🟢 Canal livre — pronto.";
-  } else if (activeId === me.userId) {
-    banner.textContent = "🟢 Você está transmitindo — toque p/ parar.";
-  } else {
-    const name = users.get(activeId)?.name || "Alguém";
-    banner.textContent = `🔊 ${name} está falando.`;
-  }
+  banner.classList.toggle("active", Boolean(speaker) && speaker !== me.userId);
+  banner.classList.toggle("mine", speaker === me.userId);
+  if (!speaker) banner.textContent = "🟢 Livre";
+  else if (speaker === me.userId) banner.textContent = "🎙️ Falando";
+  else banner.textContent = `🔴 Ocupado — ${users.get(speaker)?.name || "Alguém"} falando`;
 }
 
 function avatarEl(user) {
@@ -289,21 +336,14 @@ function renderUsers() {
     main.className = "userMain";
     const nameRow = document.createElement("span");
     nameRow.className = "userName";
-    nameRow.textContent = u.id === me.userId ? u.name + " (você)" : u.name;
-    if (u.role === "operator") {
-      const seal = document.createElement("span");
-      seal.className = "centralSeal";
-      seal.textContent = "CENTRAL";
-      nameRow.appendChild(seal);
-    }
+    nameRow.textContent = (u.id === me.userId ? u.name + " (você)" : u.name) +
+      (u.role === "operator" ? " · Central" : "");
     const statusEl = document.createElement("span");
     statusEl.className = "userStatus";
-    const statusText = speaking ? "🎙️ Falando"
-      : inMyCall ? "📞 Em chamada"
-      : busy ? "🔴 Ocupado"
-      : "🟢 Disponível";
-    statusEl.textContent = statusText +
-      (u.audioReady ? " · áudio pronto" : "");
+    statusEl.textContent = speaking ? "Falando"
+      : inMyCall ? "Na chamada"
+      : busy ? "Ocupado"
+      : "Livre";
     main.append(nameRow, document.createElement("br"), statusEl);
     li.appendChild(main);
     const actions = document.createElement("span");
@@ -311,11 +351,11 @@ function renderUsers() {
     // Chamada individual (Privado): qualquer par. Ocupado continua
     // chamável: colaborador recebe ocupado+recado; central escolhe
     // entrar/puxar/recado. Central em chamada também pode interromper.
-    if (callsEnabled() && u.id !== me.userId &&
+    if (callsEnabled() && u.id !== me.userId && !outgoingRing && !incomingRing &&
         (!currentCall || (me.role === "operator" && busy))) {
       const btn = document.createElement("button");
       btn.className = "callBtn" + (busy && !inMyCall ? " busyCall" : "");
-      btn.textContent = "📞 Privado";
+      btn.textContent = "Ligar";
       btn.title = busy && !inMyCall
         ? u.name + " está ocupado(a)"
         : "Chamada individual com " + u.name;
@@ -326,14 +366,13 @@ function renderUsers() {
     if (me.role === "operator" && u.role === "collaborator" && !currentCall) {
       const voiceBtn = document.createElement("button");
       voiceBtn.className = "voiceBtn";
-      voiceBtn.textContent = "🎙️ Msg";
+      voiceBtn.textContent = "Mensagem";
       voiceBtn.title = "Mensagem de voz para " + u.name;
       voiceBtn.onclick = () => {
         clearRecadoMode();
-        $("voiceTo").value = u.name;
         $("messageTo").value = u.name;
         selectMessageDestination("private");
-        setRoomView("messages");
+        setParticipantsOpen(false);
         toggleRecording();
       };
       actions.appendChild(voiceBtn);
@@ -344,7 +383,7 @@ function renderUsers() {
         ((me.role === "operator" && u.role === "collaborator") || busy)) {
       const recadoBtn = document.createElement("button");
       recadoBtn.className = "recadoBtn";
-      recadoBtn.textContent = "📌 Recado";
+      recadoBtn.textContent = "Recado";
       recadoBtn.title = busy
         ? "Deixar recado p/ " + u.name + " (toca ao sair da chamada)"
         : "Deixar recado que toca quando " + u.name + " entrar";
@@ -380,9 +419,10 @@ function connectAudio(force = false) {
     logInfo("Canal de áudio não aberto: servidor sem voz ao vivo nem chamadas.");
     return;
   }
-  // No modo message o canal só abre para chamada (fora dela, frame é
-  // rejeitado no servidor); no live/hybrid fica aberto p/ o geral.
-  if (!liveEnabled() && !currentCall && !force) {
+  // No modo message o canal abre para chamada e p/ ouvir o quase
+  // ao vivo (frame binário fora de chamada continua rejeitado no
+  // servidor); no live/hybrid fica aberto p/ o geral.
+  if (!liveEnabled() && !currentCall && !nearLiveEnabled() && !force) {
     logInfo("Modo mensagem: canal de áudio abre ao entrar numa chamada.");
     return;
   }
@@ -397,7 +437,10 @@ function connectAudio(force = false) {
   ws.onopen = () => {
     logInfo("Áudio WS conectado; autenticando…");
     // Token só dentro do canal (WSS em HTTPS), nunca na URL.
-    ws.send(JSON.stringify({ type: "auth", token: me.token }));
+    // Declara a capacidade do quase ao vivo: só quem declara
+    // recebe os pedaços (servidor antigo ignora o campo).
+    ws.send(JSON.stringify({ type: "auth", token: me.token,
+      capabilities: { nearLive: true, privateCallRing: true } }));
   };
   ws.onmessage = (e) => {
     if (typeof e.data !== "string") return playPcmFrame(e.data);
@@ -425,6 +468,8 @@ function connectAudio(force = false) {
       handleTxStart(msg);
     } else if (msg.type === "tx-end") {
       handleTxEnd(msg);
+    } else if (msg.type.startsWith("near-live-")) {
+      handleNearLiveMessage(msg);
     }
   };
   ws.onerror = () => logWarn("Áudio WS: erro de conexão.");
@@ -432,6 +477,11 @@ function connectAudio(force = false) {
     if (audioWs === ws) audioWs = null;
     const wasReady = audioReady;
     audioReady = false;
+    // Quase ao vivo não sobrevive à queda do canal: o servidor
+    // cancela a sessão do remetente; quem ouvia recebe a mensagem
+    // final pelo caminho normal (sem supressão de autoplay).
+    if (nearLiveTx) failNearLiveTx("conexão de áudio caiu");
+    abandonNearLiveRx("conexão de áudio caiu");
     if (!me) return;
     if (pttOn || transmitting) {
       logWarn("PTT: conexão de áudio caiu; encerrando transmissão e liberando o microfone.");
@@ -446,7 +496,8 @@ function connectAudio(force = false) {
       return;
     }
     if (!audioWanted || !audioChannelEnabled()) return; // encerrado de propósito
-    if (!liveEnabled() && !currentCall) return; // chamada acabou: volta à mensagem
+    if (!liveEnabled() && !currentCall && !nearLiveEnabled())
+      return; // chamada acabou e sem quase ao vivo: volta à mensagem
     logWarn(`Áudio WS caiu (código ${e.code}${wasReady ? "" : ", antes de autenticar"}); ` +
       `reconectando em ${Math.round(wsBackoffMs / 1000)}s…`);
     wsReconnectTimer = setTimeout(connectAudio, wsBackoffMs);
@@ -455,8 +506,14 @@ function connectAudio(force = false) {
 }
 
 // Fecha o canal de propósito (fim da chamada no modo mensagem:
-// volta ao modo mensagem, sem reconectar sozinho).
-function disconnectAudio() {
+// volta ao modo mensagem, sem reconectar sozinho). Com o quase ao
+// vivo ligado ele fica aberto p/ ouvir os pedaços — só fecha com
+// force=true (sair da sala).
+function disconnectAudio(force = false) {
+  if (!force && me && messageMode() && nearLiveEnabled()) {
+    logInfo("Áudio WS mantido aberto p/ ouvir o quase ao vivo.");
+    return;
+  }
   audioWanted = false;
   clearTimeout(wsReconnectTimer);
   if (audioWs) {
@@ -464,13 +521,13 @@ function disconnectAudio() {
     audioWs = null;
     audioReady = false;
     try { ws.close(); } catch {}
-    logInfo("Áudio WS fechado (fora de chamada no modo mensagem).");
+    logInfo("Áudio WS fechado.");
   }
 }
 
 function scheduleRejoin() {
   if (!joinParams || rejoinAttempts >= 10) {
-    $("status").textContent = "⚠️ Sessão caiu. Recarregue a página e entre de novo.";
+    setStatus("⚠️ Sessão caiu. Recarregue a página e entre de novo.");
     logError("Reentrada automática desistiu; recarregue a página.");
     return;
   }
@@ -577,6 +634,12 @@ let capture = null;    // { source, node, mute } nós de captura ativos
 let txFrames = 0, txBytes = 0, txDropped = 0;
 
 function sendPcmFrame(buffer) {
+  // Quase ao vivo: os frames de 20 ms do worklet viram pedaços
+  // numerados de chunkMs (ver seção do quase ao vivo abaixo).
+  if (nearLiveTx?.state === "capturing") {
+    appendNearLivePcm(buffer);
+    return;
+  }
   if (!transmitting) return;
   if (audioWs && audioReady && audioWs.readyState === WebSocket.OPEN) {
     audioWs.send(buffer);
@@ -759,11 +822,12 @@ function stopMicStream(stream, reason) {
 
 function destinationLabel() {
   const dest = selectedMessageDestination();
-  if (dest.recado) return `recado p/ ${dest.label}`;
-  return dest.scope === "general" ? "Geral" : dest.label;
+  if (dest.recado) return `recado para ${dest.label}`;
+  return dest.scope === "general" ? "todos" : dest.label;
 }
 // Botão principal no modo message: gravar por toque alternado.
 function updateMessageButton() {
+  if (outgoingRing || incomingRing) { updateRingUi(); return; }
   const btn = $("pttBtn");
   btn.classList.toggle("recording", messageRecording);
   btn.classList.remove("transmitting", "pending");
@@ -774,15 +838,16 @@ function updateMessageButton() {
   const sec = messageRecording
     ? Math.floor((Date.now() - recordStartedAt) / 1000) : 0;
   $("pttLabel").textContent = messageRecording
-    ? `GRAVANDO ${sec}s` : "TOQUE P/ FALAR";
+    ? `GRAVANDO ${sec}s` : "FALAR";
   $("pttSub").textContent = messageRecording
-    ? "toque p/ parar e enviar"
-    : `mensagem p/ ${destinationLabel()}`;
+    ? "toque para enviar"
+    : `para ${destinationLabel()} · toque para gravar`;
   $("cancelMessageBtn").hidden = !messageRecording;
   updateSpeakerBanner();
 }
 
 function updatePttUi(on, pending = false) {
+  if (outgoingRing || incomingRing) { updateRingUi(); return; }
   if (currentCall) { updateCallTalkUi(on, pending); return; }
   if (messageMode() && me) { updateMessageButton(); return; }
   const btn = $("pttBtn");
@@ -794,11 +859,11 @@ function updatePttUi(on, pending = false) {
     ? "Transmitindo. Toque para parar de transmitir"
     : "Toque para falar");
   $("pttLabel").textContent = pending
-    ? "CONECTANDO…"
-    : on ? "FALANDO" : "TOQUE P/ FALAR";
+    ? "AGUARDE…"
+    : on ? "FALANDO" : "FALAR";
   $("pttSub").textContent = pending
-    ? "pedindo o canal"
-    : on ? "toque p/ parar" : "canal geral · um toque liga, outro desliga";
+    ? "abrindo o canal"
+    : on ? "toque para parar" : "para todos · toque para falar";
   document.body.classList.toggle("transmitting", on);
   updateSpeakerBanner();
 }
@@ -820,8 +885,7 @@ async function setMic(on) {
     if (!stream) {
       transmitting = false;
       updatePttUi(false);
-      $("status").textContent =
-        "⚠️ Microfone indisponível para falar — você continua ouvindo. Veja o aviso acima.";
+      setStatus("⚠️ Microfone indisponível para falar — você continua ouvindo. Veja o aviso acima.");
       return false;
     }
     micStream = stream;
@@ -867,6 +931,170 @@ function beep(freqs = [880, 1320]) {
   if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
 }
 
+
+// ----- chamada privada tocando (telefonema, v1.6.0) -----
+// Quem chama vê "Chamando… aguardando aceitar" e pode cancelar.
+// Quem recebe ouve o alerta (WebAudio; se o navegador bloquear o
+// som sem toque prévio, a tela de Aceitar/Recusar continua lá) e
+// só entra na chamada ao aceitar — antes disso, nada de áudio.
+let ringToneTimer = null;
+let ringToneNodes = [];
+function stopRingTone() {
+  clearInterval(ringToneTimer);
+  ringToneTimer = null;
+  for (const n of ringToneNodes) { try { n.stop(); } catch {} }
+  ringToneNodes = [];
+}
+function playRingPattern(incoming) {
+  try {
+    const ctx = ensureAudioCtx();
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    const notes = incoming ? [880, 880, 1174] : [440, 440];
+    notes.forEach((f, i) => {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.frequency.value = f;
+      const at = ctx.currentTime + i * 0.22;
+      g.gain.setValueAtTime(incoming ? 0.16 : 0.05, at);
+      g.gain.exponentialRampToValueAtTime(0.001, at + 0.2);
+      o.connect(g).connect(ctx.destination);
+      o.start(at); o.stop(at + 0.21);
+      ringToneNodes.push(o);
+    });
+  } catch (err) { logWarn(`Alerta sonoro indisponível: ${err.message}`); }
+  if (incoming && navigator.vibrate) navigator.vibrate([250, 120, 250]);
+}
+function startRingTone(incoming) {
+  stopRingTone();
+  playRingPattern(incoming);
+  ringToneTimer = setInterval(() => playRingPattern(incoming), 3000);
+}
+function updateRingUi() {
+  $("ringingBox").hidden = !outgoingRing;
+  if (outgoingRing)
+    $("ringingText").textContent =
+      `Chamando ${outgoingRing.name}… aguardando aceitar`;
+  $("ringOverlay").hidden = !incomingRing;
+  if (incomingRing) {
+    $("ringTitle").textContent = incomingRing.priority
+      ? "Chamada da central" : "Chamada";
+    $("ringText").textContent =
+      `${incomingRing.from.name} está chamando você.`;
+  }
+  const btn = $("pttBtn");
+  if (outgoingRing || incomingRing) {
+    btn.disabled = true;
+    btn.classList.add("pending");
+    $("pttLabel").textContent = "CHAMANDO";
+    $("pttSub").textContent = outgoingRing
+      ? "aguardando aceitar" : "aceite ou recuse a chamada";
+  } else if (me) {
+    btn.disabled = false;
+    btn.classList.remove("pending");
+  }
+  updateSpeakerBanner();
+  renderCallPanel();
+}
+function clearRingState() {
+  outgoingRing = null;
+  incomingRing = null;
+  stopRingTone();
+  updateRingUi();
+}
+function showOutgoingRing(payload) {
+  const name = payload.recipient?.name || payload.to?.name ||
+    payload.call?.recipient?.name || "…";
+  outgoingRing = { callId: payload.sessionId || payload.call?.id, name };
+  hideCallNotice();
+  setStatus("");
+  logInfo(`Chamada privada tocando para ${name}; aguardando aceitar.`);
+  connectAudio(true); // canal pronto p/ quando aceitar
+  startRingTone(false);
+  updateRingUi();
+}
+function showIncomingRing(ev) {
+  if (currentCall) return; // já em chamada: servidor não toca p/ ocupado
+  const from = ev.from || ev.caller || ev.call?.caller || { name: "Alguém" };
+  incomingRing = { callId: ev.sessionId || ev.call?.id, from,
+    priority: !!ev.priority };
+  if (nearLiveTx) cancelNearLiveRecording("chamada recebida");
+  if (recorder?.state === "recording") cancelRecording();
+  logInfo(`Chamada privada de ${from.name} tocando` +
+    (ev.priority ? " (prioridade da central)" : "") + ".");
+  connectAudio(true);
+  startRingTone(true);
+  updateRingUi();
+  $("ringAcceptBtn").focus();
+  // Confirma que o toque chegou (não é aceite).
+  post(`/api/v1/calls/${incomingRing.callId}/delivered`).catch(() => {});
+}
+function handleRingTerminal(ev) {
+  const wasOutgoing = outgoingRing?.callId === (ev.sessionId || ev.call?.id);
+  const wasIncoming = incomingRing?.callId === (ev.sessionId || ev.call?.id);
+  if (!wasOutgoing && !wasIncoming) return;
+  const name = ev.recipient?.name || ev.to?.name || outgoingRing?.name || "";
+  const fromName = ev.from?.name || incomingRing?.from?.name || "";
+  clearRingState();
+  if (messageMode() && !currentCall) disconnectAudio();
+  if (ev.type === "call-rejected" && wasOutgoing) {
+    logInfo(`${name} recusou a chamada.`);
+    showCallNotice(`${name} recusou a chamada.`, [
+      { label: "Deixar recado", fn: () => armRecado(name) },
+      { label: "Fechar", secondary: true, fn: () => {} },
+    ]);
+  } else if (ev.type === "call-timeout" && wasOutgoing) {
+    logInfo(`${name} não atendeu a chamada.`);
+    showCallNotice(`${name} não atendeu.`, [
+      { label: "Deixar recado", fn: () => armRecado(name) },
+      { label: "Fechar", secondary: true, fn: () => {} },
+    ]);
+  } else if (wasIncoming) {
+    setStatus(ev.type === "call-cancelled"
+      ? `${fromName} cancelou a chamada.` : "Chamada encerrada.");
+  } else {
+    setStatus("Chamada cancelada.");
+  }
+  updatePttUi(false);
+  renderUsers();
+  playVoiceQueue();
+}
+$("ringAcceptBtn").onclick = async () => {
+  if (!incomingRing) return;
+  const callId = incomingRing.callId;
+  stopRingTone();
+  const r = await post(`/api/v1/calls/${callId}/accept`);
+  if (r.error) {
+    clearRingState();
+    setStatus("A chamada já foi encerrada.");
+    updatePttUi(false);
+    return;
+  }
+  clearRingState();
+  showCall(r.call, { incoming: true });
+};
+$("ringRejectBtn").onclick = async () => {
+  if (!incomingRing) return;
+  const callId = incomingRing.callId;
+  stopRingTone();
+  await post(`/api/v1/calls/${callId}/reject`).catch(() => {});
+  clearRingState();
+  setStatus("Chamada recusada.");
+  updatePttUi(false);
+  renderUsers();
+  playVoiceQueue();
+};
+$("ringCancelBtn").onclick = async () => {
+  if (!outgoingRing) return;
+  const callId = outgoingRing.callId;
+  stopRingTone();
+  await post(`/api/v1/calls/${callId}/cancel`).catch(() => {});
+  clearRingState();
+  setStatus("Chamada cancelada.");
+  updatePttUi(false);
+  renderUsers();
+  playVoiceQueue();
+};
+
 // ----- chamadas em grupo e individual -----
 // Entrar ouvindo é automático: ao receber call-started (ou entrar na
 // sala com grupo ativo), bipe + abre o WS de áudio e confirma
@@ -901,13 +1129,12 @@ function renderSelectList(ul, candidates, checkedSet, onChange) {
       onChange();
     };
     const name = document.createElement("span");
-    name.textContent = (u.role === "operator" ? "🎧 " : "") + u.name;
+    name.textContent = u.name + (u.role === "operator" ? " · Central" : "");
     label.append(checkbox, name);
-    const seal = document.createElement("span");
-    const busy = isBusyUser(u);
-    seal.className = busy ? "busySeal" : "freeSeal";
-    seal.textContent = busy ? "🔴 Ocupado" : "🟢 Livre";
-    li.append(label, seal);
+    const state = document.createElement("span");
+    state.className = "stateText";
+    state.textContent = isBusyUser(u) ? "Ocupado" : "Livre";
+    li.append(label, state);
     ul.appendChild(li);
   }
   if (!candidates.length)
@@ -918,18 +1145,18 @@ function groupSelectHintText(checkedSet) {
   const busyChecked = [...users.values()]
     .filter((u) => checkedSet.has(u.id) && isBusyUser(u));
   if (!busyChecked.length)
-    return "Só quem estiver marcado entra no grupo. Você entra sempre.";
+    return "Só quem estiver marcado entra. Você entra sempre.";
   return me.role === "operator"
-    ? `⚠️ Central: ${busyChecked.map((u) => u.name).join(", ")} está(ão) ` +
-      "ocupado(s) e será(ão) interrompido(s) e puxado(s) para o grupo."
-    : `🔴 ${busyChecked.map((u) => u.name).join(", ")} está(ão) ocupado(s): ` +
-      "não entra(m) agora e recebe(m) aviso discreto de que você chamou.";
+    ? `${busyChecked.map((u) => u.name).join(", ")} está ocupado e será ` +
+      "trazido para o grupo."
+    : `${busyChecked.map((u) => u.name).join(", ")} está ocupado e não entra agora.`;
 }
 
 function renderCallPanel() {
   const panel = $("callPanel");
   const groupBtn = $("groupCallBtn");
-  groupBtn.disabled = !me || !callsEnabled() || !!currentCall;
+  groupBtn.disabled = !me || !callsEnabled() || !!currentCall ||
+    !!outgoingRing || !!incomingRing;
   panel.hidden = !me || !callsEnabled() || (!currentCall && !groupSelectOpen);
   $("groupSelectBox").hidden = !groupSelectOpen || !!currentCall;
   if (groupSelectOpen && !currentCall) {
@@ -943,8 +1170,8 @@ function renderCallPanel() {
   const group = currentCall.type === "group";
   const others = currentCall.participants.filter((u) => u.id !== me.userId);
   $("callText").textContent = group
-    ? `📞 Chamada em grupo (${currentCall.participants.length} na chamada, iniciada por ${currentCall.startedBy.name})`
-    : `📞 Chamada individual com ${others[0]?.name || "…"} (iniciada por ${currentCall.startedBy.name})`;
+    ? `Chamada em grupo · ${currentCall.participants.length} pessoas`
+    : `Chamada com ${others[0]?.name || "…"}`;
   const canManage = canManageCurrentCall();
   const ul = $("callParticipants");
   ul.innerHTML = "";
@@ -953,13 +1180,12 @@ function renderCallPanel() {
     if (u.id === callSpeaker) li.className = "speaking";
     li.appendChild(avatarEl(u));
     const left = document.createElement("span");
-    left.textContent = (u.id === me.userId ? u.name + " (você)" : u.name) +
-      (u.id === currentCall.startedBy.id ? " · iniciou" : "");
-    const badge = document.createElement("span");
-    badge.className = "badge" + (u.audioReady ? "" : " notReady");
-    badge.textContent = u.id === callSpeaker ? "🎙️ falando"
-      : u.audioReady ? "✅ áudio pronto" : "⚠️ sem áudio pronto";
-    li.append(left, badge);
+    left.textContent = u.id === me.userId ? u.name + " (você)" : u.name;
+    const state = document.createElement("span");
+    state.className = "stateText";
+    state.textContent = u.id === callSpeaker ? "Falando"
+      : u.audioReady ? "Ouvindo" : "Conectando…";
+    li.append(left, state);
     if (canManage && u.id !== me.userId) {
       const removeBtn = document.createElement("button");
       removeBtn.textContent = "Remover";
@@ -981,7 +1207,7 @@ function renderCallPanel() {
       () => { $("manageHint").textContent = groupSelectHintText(manageChecked); });
     $("manageHint").textContent = candidates.length
       ? groupSelectHintText(manageChecked)
-      : "Todos na sala já estão no grupo.";
+      : "Todos já estão no grupo.";
     $("manageAddBtn").disabled = !manageChecked.size;
   }
   // Encerrar p/ todos: iniciador ou central; participante comum do
@@ -1029,20 +1255,24 @@ function updateCallTalkUi(on, pending = false) {
   btn.setAttribute("aria-pressed", on ? "true" : "false");
   btn.setAttribute("aria-label", on
     ? "Falando na chamada. Toque para parar" : "Toque para falar na chamada");
-  $("pttLabel").textContent = pending ? "CONECTANDO…" : on ? "FALANDO" : "TOQUE P/ FALAR";
-  $("pttSub").textContent = pending ? "pedindo o canal"
-    : on ? "toque p/ parar" : "na chamada · um toque liga, outro desliga";
+  $("pttLabel").textContent = pending ? "AGUARDE…" : on ? "FALANDO" : "FALAR";
+  $("pttSub").textContent = pending ? "abrindo o canal"
+    : on ? "toque para parar" : "na chamada · toque para falar";
   document.body.classList.toggle("transmitting", on);
   updateSpeakerBanner();
 }
 
 function showCall(call, { incoming = false } = {}) {
+  if (call.state === "ringing") return; // tocando não é chamada ainda
+  if (outgoingRing || incomingRing) clearRingState();
   const isNew = !currentCall || currentCall.id !== call.id;
   currentCall = call;
   callSpeaker = call.speaker || null;
   syncLegacyPrivateAlias();
   groupSelectOpen = false;
   if (isNew) {
+    if (nearLiveTx) cancelNearLiveRecording("chamada iniciada");
+    abandonNearLiveRx("chamada iniciada");
     if (recorder?.state === "recording") cancelRecording();
     resetPttToggle("chamada iniciada"); // mic mudo por padrão
     const names = call.participants.map((u) => u.name).join(", ");
@@ -1050,8 +1280,7 @@ function showCall(call, { incoming = false } = {}) {
       `${incoming ? "recebida" : "iniciada"} por ${call.startedBy.name}; ` +
       `participantes: ${names}. Entrando ouvindo automaticamente.`);
     document.body.classList.add("in-private");
-    $("status").textContent =
-      "Você já está ouvindo a chamada. Toque p/ falar só quando for falar.";
+    setStatus("Você está na chamada. Toque em FALAR para falar.");
     if (announcedCallId !== call.id) {
       announcedCallId = call.id;
       if (incoming) beep();
@@ -1078,16 +1307,15 @@ function hideCall(reason) {
   syncLegacyPrivateAlias();
   resetPttToggle("chamada encerrada");
   document.body.classList.remove("in-private");
-  $("privateBox").hidden = true;
-  $("status").textContent = reason === "timeout"
+  setStatus(reason === "timeout"
     ? "Chamada encerrada por inatividade."
     : reason === "removed"
       ? "Você foi removido(a) da chamada em grupo."
       : interrupted
         ? "A central interrompeu esta chamada."
         : messageMode()
-          ? "Chamada encerrada. Voltou ao modo mensagem de voz. 🎙️"
-          : "Chamada encerrada. Você voltou ao canal geral. 🎧";
+          ? "Chamada encerrada."
+          : "Chamada encerrada.");
   if (messageMode() && !interrupted) disconnectAudio();
   updatePttUi(false);
   if (!interrupted) beep([660]);
@@ -1125,9 +1353,8 @@ async function confirmGroupCall() {
   else { currentCall = r.call; renderCallPanel(); }
   if (r.busyParticipants?.length)
     showCallNotice(
-      `🔴 Ocupado(s), não entrou(aram) no grupo: ` +
-      `${r.busyParticipants.map((u) => u.name).join(", ")}. ` +
-      "Recebeu(ram) aviso discreto; dá p/ deixar recado depois da chamada.");
+      `Não entrou no grupo (ocupado): ` +
+      `${r.busyParticipants.map((u) => u.name).join(", ")}.`);
   if (r.interruptedParticipants?.length)
     logInfo(`Central puxou ocupado(s) p/ o grupo: ` +
       r.interruptedParticipants.map((u) => u.name).join(", ") + ".");
@@ -1138,13 +1365,13 @@ async function startIndividualCall(toId, { urgent = false, choiceMade = false } 
   // Central chamando ocupado escolhe: entrar, puxar urgente ou recado.
   if (me.role === "operator" && target && isBusyUser(target) &&
       !choiceMade && !currentCall?.participants.some((u) => u.id === toId)) {
-    showCallNotice(`🔴 ${target.name} está ocupado(a) em outra chamada. ` +
-      "Como central, você pode interromper:", [
+    showCallNotice(`${target.name} está ocupado em outra chamada. ` +
+      "Você, como central, pode:", [
       { label: "Entrar na chamada",
         fn: () => startIndividualCall(toId, { choiceMade: true }) },
-      { label: "Puxar urgente",
+      { label: "Chamar urgente",
         fn: () => startIndividualCall(toId, { urgent: true, choiceMade: true }) },
-      { label: "📌 Recado", secondary: true, fn: () => armRecado(target.name) },
+      { label: "Deixar recado", secondary: true, fn: () => armRecado(target.name) },
       { label: "Cancelar", secondary: true, fn: () => {} },
     ]);
     return;
@@ -1159,9 +1386,8 @@ async function startIndividualCall(toId, { urgent = false, choiceMade = false } 
     if (messageMode() && !currentCall) disconnectAudio();
     if (r.error.code === "target_busy") {
       const name = r.target?.name || r.error.target?.name || target?.name || "A pessoa";
-      showCallNotice(`🔴 ${name} está ocupado(a) em outra chamada. ` +
-        "Ele(a) recebeu um aviso discreto de que você chamou.", [
-        { label: "📌 Deixar recado", fn: () => armRecado(name) },
+      showCallNotice(`${name} está ocupado em outra chamada.`, [
+        { label: "Deixar recado", fn: () => armRecado(name) },
         { label: "Fechar", secondary: true, fn: () => {} },
       ]);
       return;
@@ -1169,6 +1395,11 @@ async function startIndividualCall(toId, { urgent = false, choiceMade = false } 
     return alert(r.error.message);
   }
   hideCallNotice();
+  if (r.ringing || r.call.state === "ringing") {
+    showOutgoingRing(r);
+    renderUsers();
+    return;
+  }
   if (!currentCall || currentCall.id !== r.call.id) showCall(r.call);
   else { currentCall = r.call; renderCallPanel(); renderUsers(); }
   if (r.interrupted)
@@ -1197,9 +1428,8 @@ async function addSelectedParticipants() {
   renderCallPanel();
   renderUsers();
   if (r.busyParticipants?.length)
-    showCallNotice(`🔴 Ocupado(s), não entrou(aram): ` +
-      `${r.busyParticipants.map((u) => u.name).join(", ")}. ` +
-      "Recebeu(ram) aviso discreto de chamada em espera.");
+    showCallNotice(`Não entrou (ocupado): ` +
+      `${r.busyParticipants.map((u) => u.name).join(", ")}.`);
   if (r.interruptedParticipants?.length)
     logInfo(`Central puxou ocupado(s) p/ o grupo: ` +
       r.interruptedParticipants.map((u) => u.name).join(", ") + ".");
@@ -1232,9 +1462,6 @@ $("callEndBtn").onclick = async () => {
   if (r.error) return alert(r.error.message);
   // O evento call-ended confirma e restaura a tela.
 };
-$("endCallBtn").onclick = async () => {
-  if (currentCall) await post(`/api/v1/calls/${currentCall.id}/end`);
-};
 
 // ----- mensagens de voz gravadas (geral + privado) -----
 // Quem recebe ouve automaticamente em sequência após o bipe, sem
@@ -1247,11 +1474,10 @@ const voiceSeen = new Set();
 let voicePlaying = false;
 
 function messageScopeLabel(m) {
-  if (m.recado || m.kind === "recado")
-    return m.sender?.role === "operator"
-      ? "📌 recado da central" : `📌 recado de ${m.sender?.name || "?"}`;
-  if (m.scope === "general") return "📢 geral";
-  return m.recipientRole === "operator" ? "🔒 privado p/ central" : "🔒 privado";
+  if (m.recado || m.kind === "recado") return "recado";
+  if (m.scope === "general") return "para todos";
+  if (m.scope === "group") return "para o grupo";
+  return m.recipientRole === "operator" ? "para a central" : "privada";
 }
 // ----- recado (ao entrar / ao ocupado) + resumo de expiradas -----
 // Armar: o PRÓXIMO envio p/ essa pessoa vai com recado=1. Central
@@ -1262,13 +1488,12 @@ function messageScopeLabel(m) {
 function armRecado(name) {
   if (!me || !name) return;
   recadoTarget = { name };
-  $("voiceTo").value = name;
   $("messageTo").value = name;
   selectMessageDestination("private");
-  setRoomView("messages");
+  setParticipantsOpen(false);
   updateRecadoUi();
-  setRecordStatus(`📌 Recado armado para ${name}: grave e envie; ` +
-    "toca sozinho quando a pessoa entrar ou sair da chamada.");
+  setRecordStatus("");
+  setStatus(`Recado para ${name}: toque em FALAR e grave.`);
   logInfo(`Recado armado para ${name} (próximo envio).`);
 }
 function clearRecadoMode() {
@@ -1298,15 +1523,24 @@ function showExpiredSummary(summary) {
   const period = summary.from && summary.to && summary.from !== summary.to
     ? `, de ${fmt(summary.from)} a ${fmt(summary.to)}`
     : summary.from ? `, de ${fmt(summary.from)}` : "";
-  el.textContent = `⌛ ${summary.count} mensagem(ns) expirada(s) sem ouvir` +
+  el.textContent = `${summary.count} mensagem(ns) antiga(s) sem ouvir` +
     (senders ? ` (de ${senders}${period})` : "") +
-    " — não tocam sozinhas; ouça na lista abaixo se quiser.";
+    ". Toque em Ouvir na lista, se quiser.";
   el.hidden = false;
 }
 function enqueueVoiceMessages(messages) {
   for (const m of messages || []) {
     if (voiceSeen.has(m.id)) continue;
     voiceSeen.add(m.id);
+    // Já ouviu os pedaços do quase ao vivo: não toca a mensagem
+    // final de novo no autoplay (supressão pelo messageId e pelo
+    // nearLiveTxId, p/ cobrir a corrida SSE x WS).
+    if (suppressedMessageIds.has(m.id) ||
+        (m.nearLiveTxId && (heardNearLiveTxIds.has(m.nearLiveTxId) ||
+          nearLiveRx.has(m.nearLiveTxId)))) {
+      logInfo("Mensagem já ouvida quase ao vivo; autoplay duplicado suprimido.");
+      continue;
+    }
     // Fila velha já vem filtrada do servidor; defesa extra: normal
     // expirada p/ autoplay nunca toca sozinha (recado sempre toca).
     if (m.autoplayEligible === false) {
@@ -1321,14 +1555,16 @@ function enqueueVoiceMessages(messages) {
 }
 
 async function playVoiceQueue() {
-  if (voicePlaying || currentCall || !voiceQueue.length) return;
+  // Quase ao vivo tocando tem prioridade; a fila espera ele acabar.
+  if (voicePlaying || currentCall || outgoingRing || incomingRing ||
+      nearLiveRxActive || !voiceQueue.length) return;
   voicePlaying = true;
   const message = voiceQueue[0];
   $("voiceBox").hidden = false;
   $("playVoiceBtn").hidden = true;
   $("voiceText").textContent = (message.recado || message.kind === "recado")
-    ? `📌 Recado de ${message.sender.name} — ouvindo automaticamente…`
-    : `🔔 Mensagem ${messageScopeLabel(message)} de ${message.sender.name} — ouvindo automaticamente…`;
+    ? `Recado de ${message.sender.name} — ouvindo…`
+    : `Mensagem de ${message.sender.name} — ouvindo…`;
   beep();
   try {
     const r = await fetch(`/api/v1/messages/${message.id}/audio`, {
@@ -1347,7 +1583,7 @@ async function playVoiceQueue() {
     voiceQueue.shift();
     voicePlaying = false;
     if (voiceQueue.length) return playVoiceQueue();
-    $("voiceText").textContent = "✅ Mensagem ouvida.";
+    $("voiceText").textContent = "Mensagem ouvida.";
     setTimeout(() => { if (!voiceQueue.length) $("voiceBox").hidden = true; }, 4000);
   } catch (err) {
     voicePlaying = false;
@@ -1355,7 +1591,7 @@ async function playVoiceQueue() {
       logWarn("Mensagem de voz: autoplay bloqueado pelo navegador; aguardando toque.");
       // Autoplay bloqueado: um toque só e a fila toca inteira.
       $("voiceText").textContent =
-        `🔔 ${voiceQueue.length} mensagem(ns) de voz aguardando.`;
+        `${voiceQueue.length} mensagem(ns) esperando para ouvir.`;
       $("playVoiceBtn").hidden = false;
     } else {
       logWarn(`Mensagem de voz indisponível: ${err.message}`);
@@ -1406,7 +1642,7 @@ async function replayMessage(m) {
 // NOVA/expirada/recado; tocar no cartão ouve de novo (replay).
 // Central vê todas; colaborador, só as dele (o servidor filtra).
 async function refreshMessageList() {
-  if (!me || communicationMode() === "live") return;
+  if (!me) return;
   const { messages, expiredSummary } = await get("/api/v1/messages?limit=30");
   if (expiredSummary) showExpiredSummary(expiredSummary);
   const ul = $("messageList");
@@ -1418,22 +1654,23 @@ async function refreshMessageList() {
       m.status === "expired";
     const isNew = m.direction === "received" && !m.playedByMe &&
       m.status !== "cancelled" && !isExpired;
-    if (isRecado) li.classList.add("recado");
     if (isExpired) li.classList.add("expired");
     if (isNew) li.classList.add("unplayed");
     const when = new Date(m.createdAt).toLocaleTimeString("pt-BR",
       { hour: "2-digit", minute: "2-digit" });
-    const dest = m.scope === "general" ? "📢 Geral"
-      : m.recipientRole === "operator" ? "🔒 Central" : `🔒 ${m.recipient || "?"}`;
+    const dest = m.scope === "general" ? "Para todos"
+      : m.scope === "group"
+        ? `Para ${(m.recipients || []).map((r) => r.name).join(", ") || "o grupo"}`
+      : m.recipientRole === "operator" ? "Para a central"
+      : `Para ${m.recipient || "?"}`;
     const heard = (m.receipts || []).filter((r) => r.playedAt).map((r) => r.name);
     const status = m.status === "cancelled" || m.myStatus === "cancelada"
-      ? "🚫 cancelada"
-      : isExpired
-        ? (m.audioAvailable ? "⌛ expirada — ouça manualmente" : "⌛ expirada")
-      : heard.length ? `✅ ouvida por ${heard.join(", ")}`
-      : isRecado ? "📌 aguardando ouvir (toca ao entrar/sair da chamada)"
-      : m.receiptsSummary?.delivered ? "📥 entregue, aguardando ouvir"
-      : "⏳ aguardando ouvir";
+      ? "Cancelada"
+      : isNew ? "Nova"
+      : heard.length ? `Ouvida por ${heard.join(", ")}`
+      : isRecado ? "Recado esperando"
+      : isExpired ? "Antiga"
+      : "Esperando ouvir";
     li.appendChild(avatarEl(m.sender || { name: "?" }));
     const main = document.createElement("span");
     main.className = "msgMain";
@@ -1442,7 +1679,7 @@ async function refreshMessageList() {
     const name = document.createElement("span");
     name.className = "msgName";
     name.textContent = isRecado && m.direction === "received"
-      ? `📌 Recado de ${m.sender?.name || "?"}`
+      ? `Recado de ${m.sender?.name || "?"}`
       : (m.sender?.name || "?") + (m.mine ? " (você)" : "");
     const time = document.createElement("span");
     time.className = "msgTime";
@@ -1450,14 +1687,9 @@ async function refreshMessageList() {
     top.append(name, time);
     const meta = document.createElement("span");
     meta.className = "msgMeta";
-    const badge = isRecado ? `<span class="msgBadge recado">RECADO</span> `
-      : isExpired ? `<span class="msgBadge expired">EXPIRADA</span> `
-      : isNew ? `<span class="msgBadge">NOVA</span> ` : "";
-    meta.innerHTML = badge;
-    meta.append(document.createTextNode(
-      `${dest}` +
+    meta.textContent = `${dest}` +
       (m.durationSec ? ` · ${Math.round(m.durationSec)}s` : "") +
-      ` · ${status}` + (m.playedByMe ? " · você ouviu" : "")));
+      ` · ${status}`;
     main.append(top, document.createElement("br"), meta);
     li.appendChild(main);
     const btns = document.createElement("span");
@@ -1465,7 +1697,7 @@ async function refreshMessageList() {
     if (m.audioAvailable) {
       const play = document.createElement("button");
       play.className = "playBtn";
-      play.textContent = "▶️ Ouvir";
+      play.textContent = "Ouvir";
       play.title = "Ouvir de novo";
       play.onclick = (e) => { e.stopPropagation(); replayMessage(m); };
       btns.appendChild(play);
@@ -1488,7 +1720,7 @@ async function refreshMessageList() {
     ul.appendChild(li);
   }
   if (!ul.children.length)
-    ul.innerHTML = "<li>Nenhuma mensagem ainda. Toque no botão azul para gravar a primeira.</li>";
+    ul.innerHTML = "<li>Nenhuma mensagem ainda.</li>";
 }
 
 // Gravar mensagem (até o limite do /config) e enviar: um toque grava,
@@ -1505,9 +1737,9 @@ function selectedMessageDestination() {
     return { scope: "private", to: recadoTarget.name,
       label: recadoTarget.name, recado: true };
   const value = document.querySelector('input[name="messageDest"]:checked')?.value || "general";
-  if (value === "general") return { scope: "general", to: null, label: "Geral" };
+  if (value === "general") return { scope: "general", to: null, label: "todos" };
   if (me?.role === "operator") {
-    const to = ($("messageTo").value || $("voiceTo").value || "").trim();
+    const to = $("messageTo").value.trim();
     return { scope: "private", to, label: to || "colaborador",
       recado: !!recadoTarget };
   }
@@ -1521,7 +1753,7 @@ function selectMessageDestination(value) {
 function updateDestinationUi() {
   const dest = selectedMessageDestination();
   $("destPrivateLabel").textContent =
-    me?.role === "operator" ? "🔒 Colaborador" : "🔒 Central";
+    me?.role === "operator" ? "Uma pessoa" : "Central";
   $("messageTo").hidden = !(me?.role === "operator" && dest.scope === "private");
   if (messageMode() && me) updateMessageButton();
 }
@@ -1536,28 +1768,20 @@ document.querySelectorAll('input[name="messageDest"]').forEach((r) =>
     logInfo(`Destino da mensagem: ${destinationLabel()}.`);
   }));
 // Editar o nome com o recado armado muda o alvo do recado.
-for (const id of ["messageTo", "voiceTo"])
-  $(id).addEventListener("input", () => {
-    if (!recadoTarget) return;
-    recadoTarget = { name: $(id).value.trim() };
-    $("messageTo").value = recadoTarget.name;
-    $("voiceTo").value = recadoTarget.name;
-    updateRecadoUi();
-  });
+$("messageTo").addEventListener("input", () => {
+  if (!recadoTarget) return;
+  recadoTarget = { name: $("messageTo").value.trim() };
+  updateRecadoUi();
+});
 
 function setRecordStatus(text) {
-  $("recordStatus").textContent = text;
   $("messageRecordStatus").textContent = text;
 }
 function setRecordingUi(on) {
   messageRecording = on;
-  for (const id of ["recordBtn", "messageRecordBtn"]) {
-    $(id).classList.toggle("recording", on);
-    $(id).textContent = on ? "⏹️ Parar e enviar" : "⏺️ Gravar mensagem";
-  }
-  $("cancelRecordBtn").hidden = !on;
-  if (messageMode() && me) updateMessageButton();
-  else $("cancelMessageBtn").hidden = !on;
+  // Um botão só: o FALAR grava, para e envia.
+  $("cancelMessageBtn").hidden = !on;
+  if (me) updateMessageButton();
   updateSpeakerBanner();
 }
 
@@ -1569,14 +1793,22 @@ function pickRecorderMime() {
 }
 
 async function toggleRecording() {
+  if (nearLiveTx) {
+    // Toque seguinte para e envia; finalizando, ignora o toque.
+    if (nearLiveTx.state === "capturing") stopNearLiveRecording();
+    return;
+  }
   if (recorder?.state === "recording") return recorder.stop(); // para e envia
   if (recordStarting) return; // clique duplo enquanto captura o mic
-  const dest = communicationMode() === "live"
-    ? { scope: "private", to: $("voiceTo").value.trim(),
-        label: $("voiceTo").value.trim(), recado: !!recadoTarget }
-    : selectedMessageDestination();
+  const dest = selectedMessageDestination();
   if (dest.scope === "private" && !dest.to)
     return alert("Informe o nome do colaborador (pode estar offline).");
+  // Quase ao vivo: modo message, sem recado e com a feature ligada
+  // no servidor. Recado e fallback (desligado/sem WS) seguem pelo
+  // MediaRecorder abaixo, como sempre.
+  if (messageMode() && !dest.recado && nearLiveEnabled() &&
+      await startNearLiveRecording(dest))
+    return;
   if (!window.MediaRecorder) {
     showMicNotice("gravar mensagem", { name: "NotSupportedError" });
     setRecordStatus("Gravação indisponível neste navegador/embutido; você continua ouvindo.");
@@ -1630,18 +1862,17 @@ async function toggleRecording() {
     if (!r.ok) {
       logWarn(`Mensagem de voz para ${dest.label}: envio recusado (HTTP ${r.status}` +
         `${data.error?.code ? ", " + data.error.code : ""}).`);
-      setRecordStatus("❌ " + (data.error?.message || "falha ao enviar"));
+      setRecordStatus(data.error?.message || "Não consegui enviar.");
       return;
     }
     logInfo(`${dest.recado ? "Recado enviado" : "Mensagem de voz enviada"} ` +
       `para ${dest.label} (${dest.scope}, ${Math.round(durationSec)}s, ` +
       `${Math.round(blob.size / 1024)} KB).`);
     setRecordStatus(dest.recado
-      ? `✅ Recado deixado para ${dest.label}: toca sozinho quando entrar.`
-      : `✅ Mensagem enviada para ${dest.label}. Status: aguardando ouvir.`);
+      ? `Recado deixado para ${dest.label}.`
+      : `Mensagem enviada para ${dest.label}.`);
     if (dest.recado) clearRecadoMode(); // recado é só o próximo envio
     refreshMessageList();
-    refreshSentMessages();
     refreshKnownNames();
   };
   recorder.start();
@@ -1652,46 +1883,451 @@ async function toggleRecording() {
     config.clientGuidance?.maxDurationSec || 60;
   recordTimer = setInterval(() => {
     const sec = Math.floor((Date.now() - recordStartedAt) / 1000);
-    setRecordStatus(`🔴 Gravando para ${dest.label}… ${sec}s (máx. ${maxSec}s)`);
+    setRecordStatus(`Gravando para ${dest.label}… ${sec}s`);
     if (messageMode()) updateMessageButton();
     if (sec >= maxSec && recorder?.state === "recording") recorder.stop();
   }, 250);
-  setRecordStatus(`🔴 Gravando para ${dest.label}… 0s`);
+  setRecordStatus(`Gravando para ${dest.label}…`);
 }
-$("recordBtn").onclick = toggleRecording;
-$("messageRecordBtn").onclick = toggleRecording;
 function cancelRecording() {
+  if (nearLiveTx) return cancelNearLiveRecording();
   recordCancelled = true;
   if (recorder?.state === "recording") recorder.stop();
 }
-$("cancelRecordBtn").onclick = cancelRecording;
 $("cancelMessageBtn").onclick = cancelRecording;
 
-const MESSAGE_STATUS_LABEL = {
-  pending: "⏳ aguardando ouvir", delivered: "📥 entregue",
-  played: "✅ ouvida", expired: "⌛ expirada", cancelled: "🚫 cancelada",
-};
-async function refreshSentMessages() {
-  if (me?.role !== "operator") return;
-  const { messages } = await get("/api/v1/messages?limit=30");
-  const ul = $("sentMessages");
-  ul.innerHTML = "";
-  for (const m of messages || []) {
-    const li = document.createElement("li");
-    const when = new Date(m.createdAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-    const text = document.createElement("span");
-    text.textContent = `${(m.recado || m.kind === "recado") ? "📌 recado p/ " + (m.recipient || "?") : m.scope === "general" ? "geral" : m.recipientRole === "operator" ? "central" : m.recipient} · ${when} · ${MESSAGE_STATUS_LABEL[m.status] || m.status}`;
-    li.appendChild(text);
-    if (!m.receiptsSummary?.played && m.status !== "cancelled" && m.status !== "expired") {
-      const btn = document.createElement("button");
-      btn.textContent = "Cancelar";
-      btn.onclick = async () => { await post(`/api/v1/messages/${m.id}/cancel`); refreshSentMessages(); refreshMessageList(); };
-      li.appendChild(btn);
-    }
-    ul.appendChild(li);
-  }
-  if (!ul.children.length) ul.innerHTML = "<li>Nenhuma mensagem enviada ainda.</li>";
+// ----- quase ao vivo (v1.5.0): pedaços de PCM pelo WS de áudio -----
+// Remetente: captura PCM com o mesmo worklet da chamada, agrupa em
+// pedaços de chunkMs numerados, mantém cópia p/ reenviar os
+// faltantes que o servidor pedir (near-live-missing) e encerra com
+// totalChunks. Receptor: toca com ~bufferMs de atraso, pede os
+// pedaços que faltaram (near-live-request), confirma played ao
+// terminar e suprime o autoplay duplicado da mensagem final.
+// Recado NÃO passa por aqui; sem WS/quase ao vivo desligado, o
+// fallback é o MediaRecorder de sempre (toggleRecording decide).
+let nearLiveTx = null;        // transmissão minha em andamento
+let nearLiveStartWaiter = null; // resolve do near-live-started/error
+const nearLiveRx = new Map(); // txId -> recepção em andamento
+let nearLiveRxActive = null;  // txId tocando agora (um por vez)
+const suppressedMessageIds = new Set(); // já ouvidas quase ao vivo
+const heardNearLiveTxIds = new Set();
+
+function pcmToBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 8192)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  return btoa(bin);
 }
+function base64ToPcm(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function sendNearLive(obj) {
+  if (audioWs && audioReady && audioWs.readyState === WebSocket.OPEN) {
+    audioWs.send(JSON.stringify(obj));
+    return true;
+  }
+  return false;
+}
+async function waitAudioReady(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (audioReady) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return audioReady;
+}
+function nearLiveDestination(dest) {
+  if (dest.scope === "general") return { scope: "general" };
+  return { scope: "private", to: dest.to };
+}
+
+// Retorna true se o quase ao vivo assumiu (começou ou erro já
+// mostrado); false = fallback p/ o caminho gravado (sem WS).
+async function startNearLiveRecording(dest) {
+  if (nearLiveTx) return true;
+  connectAudio(true);
+  if (!(await waitAudioReady(2500))) {
+    logWarn("Quase ao vivo: canal de áudio não ficou pronto; " +
+      "usando o caminho gravado (fallback).");
+    return false;
+  }
+  recordStarting = true;
+  const stream = await requestMicStream("quase ao vivo");
+  recordStarting = false;
+  if (!stream) {
+    setRecordStatus("Microfone indisponível para falar; você continua ouvindo.");
+    return true;
+  }
+  const tx = {
+    txId: null, dest, stream, state: "starting",
+    chunks: new Map(), nextSeq: 0, partial: new Uint8Array(0),
+    chunkBytes: nearLiveChunkMs() * 32, acked: new Set(),
+    missingRounds: 0, timer: null, finishTimer: null,
+  };
+  nearLiveTx = tx;
+  const started = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      nearLiveStartWaiter = null;
+      resolve(null);
+    }, 3000);
+    nearLiveStartWaiter = (msg) => { clearTimeout(timer); resolve(msg); };
+    if (!sendNearLive({ type: "near-live-start",
+        destination: nearLiveDestination(dest) })) {
+      clearTimeout(timer);
+      nearLiveStartWaiter = null;
+      resolve(null);
+    }
+  });
+  if (nearLiveTx !== tx) return true; // cancelado enquanto esperava
+  if (!started) {
+    cleanupNearLiveTx(tx);
+    logWarn("Quase ao vivo: servidor não respondeu; usando o caminho gravado.");
+    return false;
+  }
+  if (started.type === "near-live-error") {
+    cleanupNearLiveTx(tx);
+    logWarn(`Quase ao vivo recusado (${started.code || "erro"}).`);
+    setRecordStatus("❌ " + (started.message || "quase ao vivo recusado"));
+    return true;
+  }
+  tx.txId = started.txId;
+  // O servidor manda chunkMs; o cliente obedece.
+  if (Number.isInteger(started.chunkMs) && started.chunkMs > 0)
+    tx.chunkBytes = started.chunkMs * 32;
+  tx.state = "capturing";
+  recordStartedAt = Date.now();
+  setRecordingUi(true);
+  try {
+    await startCapture(stream); // frames PCM -> appendNearLivePcm
+  } catch (err) {
+    logWarn(`Quase ao vivo: captura falhou (${err.message}); fallback gravado.`);
+    sendNearLive({ type: "near-live-cancel", txId: tx.txId });
+    cleanupNearLiveTx(tx);
+    return false;
+  }
+  if (nearLiveTx !== tx || tx.state !== "capturing") return true;
+  const maxSec = config.voiceMessage?.maxDurationSec ||
+    config.clientGuidance?.maxDurationSec || 60;
+  tx.timer = setInterval(() => {
+    const elapsedMs = Date.now() - recordStartedAt;
+    const sec = Math.floor(elapsedMs / 1000);
+    setRecordStatus(`🔴 Quase ao vivo para ${dest.label}… ${sec}s (máx. ${maxSec}s)`);
+    if (messageMode()) updateMessageButton();
+    // Para um pedaço antes do teto: o flush do resto não pode
+    // passar da duração máxima que o servidor aceita.
+    if (elapsedMs >= maxSec * 1000 - tx.chunkBytes / 32)
+      stopNearLiveRecording();
+  }, 250);
+  setRecordStatus(`🔴 Quase ao vivo para ${dest.label}… 0s`);
+  logInfo(`Quase ao vivo iniciado p/ ${dest.label} (${dest.scope}, ` +
+    `pedaços de ${tx.chunkBytes / 32} ms).`);
+  return true;
+}
+
+function appendNearLivePcm(buffer) {
+  const tx = nearLiveTx;
+  if (!tx || tx.state !== "capturing") return;
+  const frame = new Uint8Array(buffer);
+  const merged = new Uint8Array(tx.partial.length + frame.length);
+  merged.set(tx.partial);
+  merged.set(frame, tx.partial.length);
+  let offset = 0;
+  while (merged.length - offset >= tx.chunkBytes) {
+    sendNearLiveChunk(tx, merged.subarray(offset, offset + tx.chunkBytes));
+    offset += tx.chunkBytes;
+  }
+  tx.partial = merged.slice(offset);
+}
+function sendNearLiveChunk(tx, bytes) {
+  const seq = tx.nextSeq++;
+  const pcm = pcmToBase64(bytes);
+  tx.chunks.set(seq, pcm); // cópia p/ reenviar faltantes
+  sendNearLive({ type: "near-live-chunk", txId: tx.txId, seq, pcm });
+}
+
+function stopNearLiveRecording() {
+  const tx = nearLiveTx;
+  if (!tx || tx.state !== "capturing") return;
+  tx.state = "finishing";
+  clearInterval(tx.timer);
+  stopCapture();
+  stopMicStream(tx.stream, "fim do quase ao vivo");
+  tx.stream = null;
+  if (tx.partial.length) {
+    sendNearLiveChunk(tx, tx.partial);
+    tx.partial = new Uint8Array(0);
+  }
+  if (!tx.nextSeq) {
+    sendNearLive({ type: "near-live-cancel", txId: tx.txId });
+    cleanupNearLiveTx(tx);
+    setRecordStatus("Gravação curta demais; nada enviado.");
+    return;
+  }
+  setRecordStatus(`Enviando para ${tx.dest.label}… aguardando confirmação.`);
+  logInfo(`Quase ao vivo: encerrando com ${tx.nextSeq} pedaço(s) ` +
+    `(${tx.acked.size} confirmado(s)).`);
+  sendNearLive({ type: "near-live-end", txId: tx.txId,
+    totalChunks: tx.nextSeq });
+  armNearLiveFinishTimer(tx);
+}
+
+function armNearLiveFinishTimer(tx) {
+  clearTimeout(tx.finishTimer);
+  tx.finishTimer = setTimeout(() => {
+    if (nearLiveTx === tx)
+      failNearLiveTx("servidor não confirmou o envio");
+  }, 10000);
+}
+function cleanupNearLiveTx(tx) {
+  clearInterval(tx.timer);
+  clearTimeout(tx.finishTimer);
+  if (tx.state === "capturing") stopCapture();
+  if (tx.stream) stopMicStream(tx.stream, "quase ao vivo encerrado");
+  tx.stream = null;
+  if (nearLiveTx === tx) nearLiveTx = null;
+  setRecordingUi(false);
+}
+function cancelNearLiveRecording(reason = "botão") {
+  const tx = nearLiveTx;
+  if (!tx) return;
+  if (tx.txId) sendNearLive({ type: "near-live-cancel", txId: tx.txId });
+  cleanupNearLiveTx(tx);
+  logInfo(`Quase ao vivo cancelado (${reason}); nenhuma mensagem criada.`);
+  setRecordStatus("Gravação cancelada.");
+}
+function failNearLiveTx(message) {
+  const tx = nearLiveTx;
+  if (nearLiveStartWaiter) {
+    const waiter = nearLiveStartWaiter;
+    nearLiveStartWaiter = null;
+    waiter(null);
+  }
+  if (!tx) return;
+  cleanupNearLiveTx(tx);
+  logWarn(`Quase ao vivo falhou: ${message}.`);
+  setRecordStatus("❌ Quase ao vivo falhou (" + message + "). Toque p/ tentar de novo.");
+}
+
+// --- recepção: buffer ~bufferMs, pede faltantes, confirma played ---
+function handleNearLiveMessage(msg) {
+  // Resposta do meu start (started ou erro sem seq).
+  if (nearLiveStartWaiter &&
+      (msg.type === "near-live-started" ||
+        (msg.type === "near-live-error" && msg.seq === undefined))) {
+    const waiter = nearLiveStartWaiter;
+    nearLiveStartWaiter = null;
+    waiter(msg);
+    return;
+  }
+  const tx = nearLiveTx;
+  if (tx && msg.txId === tx.txId) {
+    if (msg.type === "near-live-ack") { tx.acked.add(msg.seq); return; }
+    if (msg.type === "near-live-missing") {
+      // Reenvia os faltantes da cópia local e encerra de novo.
+      if (++tx.missingRounds > 5)
+        return failNearLiveTx("pedaços faltando demais");
+      logWarn(`Quase ao vivo: reenviando pedaço(s) ${(msg.seqs || []).join(", ")}.`);
+      for (const seq of msg.seqs || []) {
+        const pcm = tx.chunks.get(seq);
+        if (pcm) sendNearLive({ type: "near-live-chunk",
+          txId: tx.txId, seq, pcm });
+      }
+      sendNearLive({ type: "near-live-end", txId: tx.txId,
+        totalChunks: tx.nextSeq });
+      armNearLiveFinishTimer(tx);
+      return;
+    }
+    if (msg.type === "near-live-ended") {
+      const label = tx.dest.label;
+      cleanupNearLiveTx(tx);
+      logInfo(`Quase ao vivo enviado para ${label}; virou mensagem no histórico.`);
+      setRecordStatus(`✅ Mensagem enviada para ${label}. Status: aguardando ouvir.`);
+      refreshMessageList();
+        return;
+    }
+    if (msg.type === "near-live-cancelled") {
+      cleanupNearLiveTx(tx);
+      setRecordStatus("Gravação cancelada.");
+      return;
+    }
+    if (msg.type === "near-live-error") {
+      // Erro de um pedaço (taxa/tamanho): a cópia local fica e o
+      // faltante é reenviado no near-live-missing. Erro da sessão
+      // inteira encerra.
+      if (msg.seq !== undefined && msg.seq !== null) {
+        logWarn(`Quase ao vivo: pedaço ${msg.seq} recusado (${msg.code}); ` +
+          "será reenviado se o servidor pedir.");
+        return;
+      }
+      failNearLiveTx(msg.message || msg.code || "erro do servidor");
+      return;
+    }
+  }
+  // Lado de quem ouve.
+  if (msg.type === "near-live-start") return startNearLiveRx(msg);
+  if (msg.type === "near-live-chunk") return chunkNearLiveRx(msg);
+  if (msg.type === "near-live-end") return endNearLiveRx(msg);
+  if (msg.type === "near-live-cancel") return cancelNearLiveRx(msg);
+}
+
+function startNearLiveRx(msg) {
+  if (!me || msg.fromId === me.userId || nearLiveRx.has(msg.txId)) return;
+  const rx = {
+    txId: msg.txId, from: msg.from || "?", scope: msg.scope,
+    bufferMs: Number.isInteger(msg.bufferMs) ? msg.bufferMs : nearLiveBufferMs(),
+    chunks: new Map(), highest: -1, nextSeq: 0,
+    firstChunkAt: 0, playing: false, nextTime: 0, lastEndTime: 0,
+    sources: new Set(), ended: false, messageId: null,
+    lastRequestAt: 0, giveUpAt: 0, timer: null,
+  };
+  nearLiveRx.set(msg.txId, rx);
+  beep();
+  $("voiceBox").hidden = false;
+  $("playVoiceBtn").hidden = true;
+  $("voiceText").textContent =
+    `🔊 Quase ao vivo: ${rx.from} está falando…`;
+  logInfo(`Quase ao vivo: ouvindo ${rx.from} (${rx.scope}, ` +
+    `buffer ${rx.bufferMs} ms).`);
+  rx.timer = setInterval(() => tickNearLiveRx(rx), 200);
+}
+function chunkNearLiveRx(msg) {
+  const rx = nearLiveRx.get(msg.txId);
+  if (!rx || rx.chunks.has(msg.seq)) return;
+  let bytes;
+  try { bytes = base64ToPcm(msg.pcm || ""); } catch { return; }
+  if (!bytes.length || bytes.length % 2) return;
+  rx.chunks.set(msg.seq, bytes);
+  rx.highest = Math.max(rx.highest, msg.seq);
+  if (!rx.firstChunkAt) rx.firstChunkAt = Date.now();
+  tickNearLiveRx(rx);
+}
+function endNearLiveRx(msg) {
+  const rx = nearLiveRx.get(msg.txId);
+  if (!rx) return;
+  rx.ended = true;
+  rx.messageId = msg.messageId || null;
+  if (rx.chunks.size && rx.messageId) {
+    // Ouviu os pedaços: a mensagem final não toca de novo.
+    suppressedMessageIds.add(rx.messageId);
+    heardNearLiveTxIds.add(rx.txId);
+    const i = voiceQueue.findIndex((m) => m.id === rx.messageId);
+    if (i >= 0) voiceQueue.splice(i, 1);
+  }
+  rx.giveUpAt = Date.now() + 4000; // prazo p/ faltantes chegarem
+  tickNearLiveRx(rx);
+}
+function cancelNearLiveRx(msg) {
+  const rx = nearLiveRx.get(msg.txId);
+  if (!rx) return;
+  logInfo(`Quase ao vivo de ${rx.from} cancelado; nada p/ ouvir.`);
+  cleanupNearLiveRx(rx);
+  $("voiceText").textContent = "Transmissão cancelada.";
+  setTimeout(() => { if (!voiceQueue.length && !nearLiveRx.size)
+    $("voiceBox").hidden = true; }, 3000);
+}
+function cleanupNearLiveRx(rx) {
+  clearInterval(rx.timer);
+  for (const src of rx.sources) { try { src.stop(); } catch {} }
+  rx.sources.clear();
+  nearLiveRx.delete(rx.txId);
+  if (nearLiveRxActive === rx.txId) nearLiveRxActive = null;
+}
+// Abandona recepções (chamada entrou, canal caiu): sem suprimir a
+// mensagem final — ela toca pelo autoplay normal depois.
+function abandonNearLiveRx(reason) {
+  for (const rx of [...nearLiveRx.values()]) {
+    if (rx.messageId) suppressedMessageIds.delete(rx.messageId);
+    heardNearLiveTxIds.delete(rx.txId);
+    cleanupNearLiveRx(rx);
+    logInfo(`Quase ao vivo de ${rx.from} interrompido (${reason}); ` +
+      "a mensagem final toca pelo caminho normal.");
+  }
+}
+function tickNearLiveRx(rx) {
+  if (!nearLiveRx.has(rx.txId)) return;
+  if (currentCall || voicePlaying) return; // chamada/fila têm prioridade
+  if (nearLiveRxActive && nearLiveRxActive !== rx.txId) return;
+  const ctx = ensureAudioCtx();
+  if (!rx.playing) {
+    if (!rx.chunks.size) {
+      if (rx.ended) {
+        cleanupNearLiveRx(rx); // nada ouvido: final toca normal
+        if (!voiceQueue.length && !nearLiveRx.size)
+          $("voiceBox").hidden = true;
+      }
+      return;
+    }
+    // Espera o buffer encher (ou o fim chegar) antes de tocar.
+    if (!rx.ended && Date.now() - rx.firstChunkAt < rx.bufferMs) return;
+    rx.playing = true;
+    nearLiveRxActive = rx.txId;
+    rx.nextTime = ctx.currentTime + 0.05;
+    $("voiceBox").hidden = false;
+    $("voiceText").textContent = `🔊 Ouvindo ${rx.from} (quase ao vivo)…`;
+  }
+  // Agenda os pedaços contíguos que já chegaram, em sequência.
+  while (rx.chunks.has(rx.nextSeq)) {
+    const bytes = rx.chunks.get(rx.nextSeq);
+    const pcm = new Int16Array(bytes.buffer, bytes.byteOffset,
+      bytes.length / 2);
+    const audioBuffer = ctx.createBuffer(1, pcm.length, 16000);
+    const channel = audioBuffer.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(ctx.destination);
+    const startAt = Math.max(rx.nextTime, ctx.currentTime + 0.03);
+    source.start(startAt);
+    rx.nextTime = startAt + audioBuffer.duration;
+    rx.lastEndTime = rx.nextTime;
+    rx.sources.add(source);
+    source.onended = () => rx.sources.delete(source);
+    rx.nextSeq++;
+  }
+  // Faltantes abaixo do maior seq recebido: pede ao servidor.
+  const missing = [];
+  for (let seq = rx.nextSeq; seq <= rx.highest; seq++)
+    if (!rx.chunks.has(seq)) missing.push(seq);
+  if (missing.length && Date.now() - rx.lastRequestAt > 600) {
+    rx.lastRequestAt = Date.now();
+    sendNearLive({ type: "near-live-request", txId: rx.txId,
+      seqs: missing.slice(0, 120) });
+  }
+  if (!rx.ended) return;
+  if (missing.length) {
+    if (Date.now() > rx.giveUpAt) {
+      // Não completou: ouve a mensagem final inteira pelo autoplay.
+      logWarn(`Quase ao vivo de ${rx.from} incompleto; ` +
+        "ouvindo a mensagem final pelo caminho normal.");
+      const { messageId, txId, from, scope } = rx;
+      if (messageId) suppressedMessageIds.delete(messageId);
+      heardNearLiveTxIds.delete(txId);
+      cleanupNearLiveRx(rx);
+      if (messageId)
+        enqueueVoiceMessages([{ id: messageId, scope,
+          sender: { name: from }, autoplayEligible: true,
+          nearLiveTxId: txId }]);
+    }
+    return;
+  }
+  if (rx.nextSeq > rx.highest &&
+      ctx.currentTime >= rx.lastEndTime - 0.05) {
+    const { messageId, from } = rx;
+    cleanupNearLiveRx(rx);
+    logInfo(`Quase ao vivo de ${from} ouvido até o fim.`);
+    $("voiceText").textContent = "Mensagem ouvida.";
+    setTimeout(() => { if (!voiceQueue.length && !nearLiveRx.size)
+      $("voiceBox").hidden = true; }, 4000);
+    if (messageId)
+      post(`/api/v1/messages/${messageId}/played`)
+        .then(() => refreshMessageList()).catch(() => {});
+    playVoiceQueue();
+  }
+}
+
 async function refreshKnownNames() {
   if (me?.role !== "operator") return;
   const { names } = await get("/api/v1/known-names");
@@ -1704,11 +2340,9 @@ async function refreshKnownNames() {
   for (const n of names || []) {
     const li = document.createElement("li");
     const text = document.createElement("span");
-    text.textContent = `${n.online ? "🟢" : "⚪"} ${n.name}` +
-      (n.online ? " (na sala)" : " (offline)");
+    text.textContent = `${n.name} · ${n.online ? "na sala" : "fora da sala"}`;
     const btn = document.createElement("button");
-    btn.className = "recadoBtn";
-    btn.textContent = "📌 Recado";
+    btn.textContent = "Recado";
     btn.title = "Deixar recado que toca quando " + n.name + " entrar";
     btn.onclick = () => armRecado(n.name);
     li.append(text, btn);
@@ -1720,8 +2354,8 @@ async function refreshKnownNames() {
 
 // ----- auditoria de transmissões (só central) -----
 const AUDIT_RESULT_LABEL = {
-  delivered: "✅ entregue", "no-listeners": "🔇 sem ouvintes",
-  interrupted: "⚠️ interrompida",
+  delivered: "ouvida", "no-listeners": "ninguém ouviu",
+  interrupted: "interrompida",
 };
 function openAudit() { $("auditOverlay").hidden = false; refreshAudit(); $("auditCloseBtn").focus(); }
 function closeAudit() { $("auditOverlay").hidden = true; }
@@ -1754,15 +2388,15 @@ async function refreshAudit() {
   const ul = $("auditList");
   ul.innerHTML = "";
   $("auditNote").textContent = data.recordingEnabled
-    ? "⚠️ Gravação de transmissões LIGADA no servidor (RECORD_AUDIO=1)."
-    : "Gravação de áudio desligada — só o registro de quem falou, quando e para quem.";
+    ? "A gravação das falas está ligada no servidor."
+    : "Só o registro de quem falou, quando e para quem. Sem gravação.";
   for (const t of data.transmissions || []) {
     const li = document.createElement("li");
     const when = new Date(t.startedAt).toLocaleString("pt-BR",
       { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const scope = t.scope === "group" ? "📞 grupo"
-      : t.scope === "individual" ? `📞 individual com ${t.peer?.name || "?"}`
-      : t.scope === "private" ? `🔒 privado com ${t.peer?.name || "?"}` : "📢 geral";
+    const scope = t.scope === "group" ? "grupo"
+      : t.scope === "individual" ? `chamada com ${t.peer?.name || "?"}`
+      : t.scope === "private" ? `chamada com ${t.peer?.name || "?"}` : "para todos";
     const text = document.createElement("span");
     text.textContent = `${when} · ${t.speaker?.name || "?"} · ${scope} · ` +
       `${(t.durationMs / 1000).toFixed(1)}s · ${t.listeners} ouvinte(s)` +
@@ -1772,7 +2406,7 @@ async function refreshAudit() {
     li.appendChild(text);
     if (t.recording) {
       const btn = document.createElement("button");
-      btn.textContent = "⬇️ Áudio";
+      btn.textContent = "Ouvir";
       btn.title = "Baixar gravação desta transmissão";
       btn.onclick = () => downloadWithAuth(
         `/api/v1/audit/${t.id}/audio`, `transmissao-${t.id}.wav`);
@@ -1792,7 +2426,7 @@ function refreshJoinForm() {
   const role = selectedRole();
   $("operatorPassword").hidden = role !== "operator";
   $("pin").hidden = !(role === "collaborator" && config.pinRequired);
-  $("joinBtn").textContent = role === "operator" ? "ENTRAR COMO CENTRAL" : "ENTRAR";
+  $("joinBtn").textContent = "ENTRAR";
 }
 document.querySelectorAll('input[name="role"]').forEach((r) => (r.onchange = refreshJoinForm));
 
@@ -1800,45 +2434,40 @@ function showVersion(v) {
   const label = v ? `v${v}` : "v?";
   $("versionBadge").textContent = label;
   $("roomVersion").textContent = label;
-  $("versionFooter").textContent = `Sentinela PTT ${label}`;
-  document.title = `Sentinela PTT ${label} — Sala Geral`;
+  $("versionFooter").textContent = `Sentinela ${label}`;
+  document.title = `Sentinela ${label} — Sala Geral`;
 }
-// Mensagens x Participantes no mesmo espaço (botão Participantes);
-// no computador o CSS mostra as duas colunas.
-let roomView = "messages";
-function setRoomView(view) {
-  roomView = view === "participants" ? "participants" : "messages";
-  const live = communicationMode() === "live";
-  $("messagePanel").hidden = live || roomView !== "messages";
-  $("participantsPanel").hidden = !live && roomView !== "participants";
-  $("participantsBtn").querySelector("span").textContent =
-    roomView === "participants" && !live ? "Mensagens" : "Participantes";
+// Uma tela só: mensagens sempre visíveis; Participantes abre e
+// fecha embaixo (ligar, mensagem, recado, mãos livres e, p/ a
+// central, recado p/ quem está fora e histórico moram lá dentro).
+let participantsOpen = false;
+function setParticipantsOpen(open) {
+  participantsOpen = !!open;
+  $("participantsPanel").hidden = !participantsOpen;
+  $("participantsBtn").setAttribute("aria-expanded", String(participantsOpen));
+  if (participantsOpen) {
+    renderUsers();
+    $("participantsPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
 }
-$("participantsBtn").onclick = () =>
-  setRoomView(roomView === "participants" ? "messages" : "participants");
-// Recado (só central): leva aos conhecidos, inclusive offline.
+$("participantsBtn").onclick = () => setParticipantsOpen(!participantsOpen);
+// Recado (só central): abre Participantes nos conhecidos.
 $("recadoBtn").onclick = () => {
-  setRoomView("participants");
+  setParticipantsOpen(true);
   $("operatorDetails").open = true;
+  refreshKnownNames();
   $("knownNamesList").scrollIntoView({ behavior: "smooth", block: "nearest" });
 };
-// A tela segue o servidor: modo message = botão grava + painel de
-// mensagens; live = comportamento antigo; hybrid = PTT ao vivo +
-// painel com botão próprio de gravar.
+// A tela segue o servidor sem mostrar modo técnico: o FALAR grava
+// mensagem (message/hybrid ou destino privado) ou fala ao vivo
+// (live p/ todos); dentro de chamada, sempre fala na chamada.
 function applyModeUi() {
-  const mode = communicationMode();
-  $("modePillText").textContent =
-    mode === "message" ? "Mensagens" : mode === "hybrid" ? "Híbrido" : "Ao vivo";
-  setRoomView(mode === "live" ? "participants" : roomView);
   if (me) renderCallPanel();
   else $("callPanel").hidden = !callsEnabled();
-  $("messageRecordRow").hidden = mode !== "hybrid";
-  $("messageModeNote").textContent = mode === "message"
-    ? "um toque grava · outro envia" : "gravar e enviar quando quiser";
   updateDestinationUi();
-  if (mode === "message" && !me) {
-    $("pttLabel").textContent = "TOQUE P/ FALAR";
-    $("pttSub").textContent = "mensagem de voz";
+  if (!me) {
+    $("pttLabel").textContent = "FALAR";
+    $("pttSub").textContent = "entre na sala para falar";
   }
   if (me) { updatePttUi(false); updateSpeakerBanner(); }
 }
@@ -1850,17 +2479,16 @@ async function loadConfig() {
     `central ${c.operatorAvailable ? "disponível" : "indisponível"}, ` +
     `ao vivo ${c.features?.liveAudio ? "ligado" : "desativado"}, ` +
     `chamadas ${c.features?.groupCall ? "ligadas" : "desligadas"}, ` +
+    `quase ao vivo ${c.features?.nearLive
+      ? `ligado (pedaço ${c.capabilities?.nearLive?.chunkMs} ms, ` +
+        `buffer ${c.capabilities?.nearLive?.bufferMs} ms)` : "desligado"}, ` +
     `gravação ${c.recordingEnabled ? "LIGADA" : "desligada"}.`);
   config = c;
   applyModeUi();
   showVersion(c.version);
   $("serverStatus").classList.remove("offline");
-  $("serverStatusText").textContent =
-    `Servidor online · v${c.version} · ${c.communicationMode || "live"}`;
-  $("joinServerInfo").textContent =
-    `${location.host} · modo ${c.communicationMode || "live"} · ` +
-    `chamadas ${c.features?.groupCall ? "ligadas" : "desligadas"} · ` +
-    `PIN ${c.pinRequired ? "exigido" : "não exigido"}`;
+  $("serverStatusText").textContent = "Pronto para entrar";
+  $("joinServerInfo").textContent = `Servidor: ${location.host}`;
   if (!c.operatorAvailable) {
     document.querySelector('input[name="role"][value="operator"]').disabled = true;
     $("operatorNote").hidden = false;
@@ -1871,7 +2499,7 @@ async function loadConfig() {
 const configReady = loadConfig().catch((err) => {
   logError(`Falha ao carregar /api/v1/config: ${err.message}`);
   $("serverStatus").classList.add("offline");
-  $("serverStatusText").textContent = "Servidor indisponível — verifique a conexão";
+  $("serverStatusText").textContent = "Sem conexão com o servidor";
   showVersion(null); return null;
 });
 
@@ -1919,8 +2547,21 @@ function connectEvents() {
         resetPttToggle("floor geral perdido ou liberado");
       renderUsers();
     }
-    // Chamadas (grupo/individual): entrar ouvindo é automático.
-    if (ev.type === "call-started") {
+    // Privada tocando: aceitar/recusar (recebendo) ou aguardando
+    // aceitar (chamando). Áudio só depois do aceite.
+    if (ev.type === "call-ringing") showIncomingRing(ev);
+    if (ev.type === "call-ringing-state") {
+      if (!outgoingRing || outgoingRing.callId === ev.sessionId)
+        showOutgoingRing(ev);
+    }
+    if (ev.type === "call-accepted") {
+      clearRingState();
+      showCall(ev.call, { incoming: ev.call.startedBy.id !== me.userId });
+    }
+    if (["call-rejected", "call-timeout", "call-cancelled"].includes(ev.type))
+      handleRingTerminal(ev);
+    // Grupo e privada direta/aceita: entrar ouvindo é automático.
+    if (ev.type === "call-started" && ev.call.state !== "ringing") {
       showCall(ev.call, { incoming: ev.call.startedBy.id !== me.userId });
     }
     if (ev.type === "call-updated") {
@@ -1935,7 +2576,7 @@ function connectEvents() {
         syncLegacyPrivateAlias();
         renderCallPanel();
         renderUsers();
-      } else if (!currentCall &&
+      } else if (!currentCall && ev.call.state !== "ringing" &&
           ev.call.participants.some((u) => u.id === me.userId)) {
         showCall(ev.call, { incoming: true });
       }
@@ -1960,23 +2601,22 @@ function connectEvents() {
     if (ev.type === "call-waiting") {
       logInfo(`Chamada em espera: ${ev.from?.name || "?"} está chamando ` +
         `(${ev.kind === "group" ? "grupo" : "individual"}).`);
-      showCallNotice(`📞 ${ev.message || "Alguém está chamando"} — ` +
-        "você está ocupado(a); nada foi interrompido.", [], { discreet: true });
+      showCallNotice(`${ev.from?.name || "Alguém"} tentou chamar você. ` +
+        "Sua chamada continua.", [], { discreet: true });
     }
     // Interrupção da central: aviso claro (entrou ou puxou).
     if (ev.type === "call-interrupted") {
       logWarn(`Chamada interrompida pela central (${ev.mode}): ${ev.message || ""}`);
       showCallNotice(ev.mode === "join"
-        ? `🎧 ${ev.by?.name || "Central"} entrou nesta chamada.`
-        : `⚠️ ${ev.by?.name || "Central"} interrompeu a chamada de ` +
-          `${ev.target?.name || "você"} (urgente).`);
+        ? `${ev.by?.name || "Central"} entrou nesta chamada.`
+        : `${ev.by?.name || "Central"} chamou ${ev.target?.name || "você"} urgente.`);
       beep([980, 980]);
     }
     // Eventos legados da chamada privada: o servidor emite os dois;
     // com call-* presente, private-* é só confirmação (sem duplicar).
     if (ev.type === "private-call-delivered") {
       logInfo(`Chamada entregue para ${ev.call.target?.name || "o colaborador"}.`);
-      $("status").textContent = "✅ Chamada entregue. Toque em Falar para falar.";
+      setStatus("Chamada entregue. Toque em FALAR para falar.");
     }
     // Mensagem de voz (geral/privado): toca sozinha, sem interação.
     if (ev.type === "voice-message-pending") {
@@ -1992,13 +2632,18 @@ function connectEvents() {
       const i = voiceQueue.findIndex((m) => m.id === ev.message?.id);
       if (i >= 0) voiceQueue.splice(i, 1);
       refreshMessageList();
-      refreshSentMessages();
-    }
+      }
     if (ev.type === "connected") {
       logInfo("Servidor confirmou a conexão de eventos (connected).");
       if (ev.config) { config = ev.config; applyModeUi(); }
-      // Ressincroniza a chamada após queda/reconexão do SSE.
-      if (ev.call && currentCall?.id !== ev.call.id)
+      // Ressincroniza após queda/reconexão: tocando volta como
+      // toque (aceitar/recusar ou aguardando), ativa como chamada.
+      if (ev.ringingCall || ev.call?.state === "ringing") {
+        const ring = ev.ringingCall || ev.call;
+        if (ring.recipientId === me.userId || ring.recipient?.id === me.userId)
+          showIncomingRing(ring.call ? ring : { ...ring, call: ring });
+        else showOutgoingRing(ring.call ? ring : { ...ring, call: ring });
+      } else if (ev.call && currentCall?.id !== ev.call.id)
         showCall(ev.call, { incoming: ev.call.startedBy.id !== me.userId });
       else if (ev.call && currentCall?.id === ev.call.id) {
         currentCall = ev.call; // resumo fresco após reconexão
@@ -2007,6 +2652,8 @@ function connectEvents() {
         renderCallPanel();
       } else if (!ev.call && currentCall)
         hideCall("ended");
+      else if (!ev.call && (outgoingRing || incomingRing))
+        clearRingState();
       if (ev.expiredSummary) showExpiredSummary(ev.expiredSummary);
       enqueueVoiceMessages(ev.pendingMessages);
       refreshMessageList();
@@ -2015,8 +2662,7 @@ function connectEvents() {
       logInfo(`Mensagem de voz: status = ${ev.message?.status || "atualizado"}` +
         (ev.message?.receiptsSummary
           ? ` (ouvida por ${ev.message.receiptsSummary.played})` : "") + ".");
-      refreshSentMessages();
-      refreshMessageList();
+        refreshMessageList();
     }
   };
 }
@@ -2035,7 +2681,9 @@ function setupSession(joined) {
   syncLegacyPrivateAlias();
   resetPttToggle("nova sessão");
   document.body.classList.remove("in-private");
-  $("privateBox").hidden = true;
+  outgoingRing = null;
+  incomingRing = null;
+  stopRingTone();
   logInfo(`Sessões na sala: eu [${shortId(me.userId)}]` +
     (joined.peers.length
       ? "; " + joined.peers.map((p) => `${p.name} [${shortId(p.id)}] (${p.role === "operator" ? "central" : "colaborador"})`).join("; ")
@@ -2049,25 +2697,22 @@ function setupSession(joined) {
   $("meLabel").textContent =
     `${me.name} · ${me.role === "operator" ? "Central" : "Colaborador"}`;
   hideCallNotice();
+  setParticipantsOpen(false);
   applyModeUi();
-  setRoomView(messageMode() ? "messages" : "participants");
-  $("status").textContent = messageMode()
-    ? (me.role === "operator"
-      ? "Você é a central 🎧 — grave para o Geral ou para um colaborador; respostas tocam sozinhas."
-      : "Você está na sala. Mensagens chegam e tocam sozinhas; toque no botão para gravar.")
-    : me.role === "operator"
-      ? "Você é a central 🎧 — Chamar ou Msg em cada pessoa."
-      : "Você está na sala. Se chamarem ou mandarem mensagem, você ouve automaticamente. 🎧";
+  setStatus("Toque em FALAR para gravar. Mensagens tocam sozinhas.");
   $("pttBtn").disabled = false;
   updatePttUi(false);
   renderUsers();
-  // Quem entra na sala não entra em grupo existente; `call` só vem
-  // se já for participante (ex.: reconexão). Aí entra ouvindo.
-  if (joined.call) showCall(joined.call, { incoming: true });
+  // Reconexão tocando: volta o toque. Chamada ativa: entra ouvindo.
+  // Quem entra na sala não entra em grupo existente.
+  if (joined.ringingCall || joined.call?.state === "ringing") {
+    const ring = joined.ringingCall || { ...joined.call, call: joined.call };
+    if (ring.recipient?.id === me.userId) showIncomingRing(ring);
+    else showOutgoingRing(ring);
+  } else if (joined.call) showCall(joined.call, { incoming: true });
   $("recadoBtn").hidden = me.role !== "operator";
   if (me.role === "operator") {
     $("operatorBox").hidden = false;
-    refreshSentMessages();
     refreshKnownNames();
   }
   showExpiredSummary(joined.expiredSummary); // resumo discreto, sem tocar fila velha
@@ -2079,9 +2724,12 @@ $("leaveBtn").onclick = async () => {
   if (!me) return;
   logInfo("Saindo da sala pelo botão Sair.");
   stopHandsFree("saiu da sala");
+  clearRingState();
+  if (nearLiveTx) cancelNearLiveRecording("saiu da sala");
+  abandonNearLiveRx("saiu da sala");
   await post("/api/v1/leave").catch(() => {});
   if (eventsSource) eventsSource.close();
-  disconnectAudio();
+  disconnectAudio(true);
   resetPttToggle("saiu da sala");
   me = null;
   currentCall = null;
@@ -2121,6 +2769,7 @@ $("joinBtn").onclick = async () => {
     name, role, protocolVersion: 2,
     pin: $("pin").value.trim(),
     password: $("operatorPassword").value,
+    capabilities: { privateCallRing: true },
   };
   const joined = await post("/api/v1/join", joinParams);
   if (joined.error) {
@@ -2130,7 +2779,7 @@ $("joinBtn").onclick = async () => {
   logInfo(`Entrou na sala ${joined.room.name} como ${joined.user.name} ` +
     `(${joined.user.role === "operator" ? "central" : "colaborador"}); ` +
     `${joined.peers.length} pessoa(s) já na sala.`);
-  $("room").textContent = joined.room.name + (joined.user.role === "operator" ? " — central 🎧" : "");
+  $("room").textContent = joined.room.name;
   setupSession(joined);
 };
 
@@ -2152,8 +2801,8 @@ function updateHandsFreeUi() {
 async function startHandsFree() {
   if (!me || handsFreeOn) return;
   if (!currentCall && !liveEnabled()) {
-    showCallNotice("🎧 Mãos livres funciona dentro de uma chamada " +
-      "(ou no canal ao vivo). Entre numa chamada e ligue de novo.");
+    showCallNotice("Mãos livres funciona dentro de uma chamada. " +
+      "Entre numa chamada e ligue de novo.");
     logInfo("Mãos livres: fora de chamada no modo mensagem; não ligado.");
     return;
   }
@@ -2169,7 +2818,7 @@ async function startHandsFree() {
   voxVoiceSince = 0; voxSilenceSince = 0;
   updateHandsFreeUi();
   logInfo("Mãos livres ligado: fale e ele transmite; silêncio devolve o canal.");
-  $("status").textContent = "🎧 Mãos livres ligado — é só falar.";
+  setStatus("Mãos livres ligado — é só falar.");
   const data = new Float32Array(voxAnalyser.fftSize);
   voxTimer = setInterval(() => {
     if (!handsFreeOn || !voxAnalyser) return;
@@ -2232,7 +2881,7 @@ function armPttMaxTimer(seq) {
   pttMaxTimer = setTimeout(() => {
     if (!pttOn || seq !== pttSeq) return;
     logWarn("PTT: limite de 60s de transmissão contínua atingido; desligando automaticamente.");
-    $("status").textContent = "⏱️ Transmissão encerrada no limite de 60 segundos. Toque para falar de novo.";
+    setStatus("Fala encerrada no limite de 60 segundos.");
     beep([520]);
     stopTalk("limite de 60s");
   }, PTT_MAX_MS);
@@ -2285,7 +2934,7 @@ async function startTalk(source = "toque") {
     if (seq === pttSeq) {
       pttOn = false;
       updatePttUi(false);
-      $("status").textContent = "⚠️ Não consegui pedir o canal. Verifique a conexão e toque de novo.";
+      setStatus("⚠️ Não consegui pedir o canal. Verifique a conexão e toque de novo.");
     }
     logWarn(`PTT: pedido de floor falhou (${err.message}); microfone não capturado.`);
     return;
@@ -2300,9 +2949,11 @@ async function startTalk(source = "toque") {
     pttOn = false;
     updatePttUi(false);
     logWarn("PTT: floor negado (canal ocupado); microfone não capturado.");
-    $("status").textContent = currentCall
-      ? "Alguém está falando na chamada — aguarde sua vez."
-      : "Canal ocupado — aguarde sua vez.";
+    setStatus(r.code === "call_ringing"
+      ? "Aguarde a pessoa aceitar a chamada."
+      : currentCall
+        ? "Alguém está falando — aguarde sua vez."
+        : "Ocupado — aguarde sua vez.");
     return;
   }
   logInfo(`PTT: floor concedido (${r.scope || scopeLabel}).`);
@@ -2355,9 +3006,12 @@ async function stopTalk(reason = "toque seguinte") {
 
 function toggleTalk(source = "toque") {
   if (!me || $("pttBtn").disabled) return;
-  // Em chamada, o botão principal é Falar/Parar (mesmo no modo
-  // mensagem); fora dela, modo mensagem grava e live transmite.
-  if (!currentCall && messageMode()) {
+  if (outgoingRing || incomingRing) return; // aceite/recuse/cancele primeiro
+  // Um botão só: na chamada fala na chamada; fora dela, grava
+  // mensagem quando o destino é uma pessoa/recado ou no modo
+  // mensagem; para todos no modo ao vivo, fala ao vivo.
+  if (!currentCall && (messageMode() || recadoTarget ||
+      selectedMessageDestination().scope === "private")) {
     logInfo(`Mensagem: toque para ${messageRecording ? "parar e enviar" : "gravar"} (${source}).`);
     toggleRecording();
     return;
@@ -2387,6 +3041,7 @@ addEventListener("keydown", (e) => {
 // plano. Vale para transmissão e para gravação de mensagem.
 addEventListener("pagehide", () => {
   resetPttToggle("página fechando");
+  if (nearLiveTx) cancelNearLiveRecording("página fechando");
   if (recorder?.state === "recording") { recordCancelled = true; recorder.stop(); }
   stopMicStream(recordStream, "página fechando");
   recordStream = null;
@@ -2396,6 +3051,10 @@ document.addEventListener("visibilitychange", () => {
   if (pttOn || transmitting || micStream) {
     logInfo("Página oculta: desligando transmissão, liberando microfone e floor.");
     stopTalk("página oculta");
+  }
+  if (nearLiveTx) {
+    logInfo("Página oculta: cancelando quase ao vivo e liberando microfone.");
+    cancelNearLiveRecording("página oculta");
   }
   if (recorder?.state === "recording") {
     logInfo("Página oculta: cancelando gravação e liberando microfone.");

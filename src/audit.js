@@ -207,5 +207,5 @@ module.exports = {
   AUDIT_FILE, RECORDINGS_DIR,
   appendAudit, listAudit, getAudit, auditToCsv,
   recordingEnabled, recordingRetentionDays,
-  startRecording, recordingPath, sweepRecordings,
+  startRecording, recordingPath, sweepRecordings, wavHeader,
 };

@@ -28,12 +28,20 @@ test("microfone só captura com floor concedido e libera ao desligar", () => {
 });
 
 test("frames só saem com transmissão ligada e canal pronto", () => {
-  assert.match(app, /function sendPcmFrame\(buffer\) \{\n  if \(!transmitting\) return;/);
+  // Fora do quase ao vivo, frame binário só com transmissão ligada;
+  // no quase ao vivo os frames viram pedaços numerados.
+  assert.match(app, /nearLiveTx\?\.state === "capturing"/);
+  assert.match(app, /appendNearLivePcm\(buffer\)/);
+  assert.match(app, /if \(!transmitting\) return;/);
   assert.match(app, /audioWs\.readyState === WebSocket\.OPEN/);
 });
 
-test("canal de áudio só abre se houver canal (geral ou chamada)", () => {
+test("canal de áudio só abre se houver canal (geral, chamada ou quase ao vivo)", () => {
   assert.match(app, /function connectAudio\(force = false\) \{\n  if \(!me\) return;\n  if \(!audioChannelEnabled\(\)\)/);
   assert.match(app, /Modo mensagem: canal de áudio abre ao entrar numa chamada/);
-  assert.match(app, /function disconnectAudio\(\)/);
+  // No modo message com quase ao vivo ligado, o canal abre p/ ouvir
+  // os pedaços e não fecha ao sair da chamada.
+  assert.match(app, /!liveEnabled\(\) && !currentCall && !nearLiveEnabled\(\)/);
+  assert.match(app, /function disconnectAudio\(force = false\)/);
+  assert.match(app, /disconnectAudio\(true\)/); // sair da sala fecha de vez
 });

@@ -22,6 +22,17 @@
 //   recebe {type:"tx-status", listeners:N} quando o nº de ouvintes com
 //   canal aberto muda — sem isso, falar "para ninguém" era silencioso
 //   (causa provável do intermitente; ver docs/API.md).
+// - Quase ao vivo (v1.5.0): o auth pode declarar
+//   capabilities:{nearLive:true}; só conexão que declarou recebe
+//   pedaços (app antigo ignora e recebe a mensagem final). As
+//   mensagens de texto near-live-* são entregues ao NearLiveManager
+//   via deps.onNearLiveMessage; o relay só transporta.
+// - Toque da privada (v1.6.0): o auth também pode declarar
+//   capabilities:{privateCallRing:true}; o relay só repassa a
+//   declaração ao servidor (deps.onCapabilities), que guarda na
+//   presença e decide ringing x direto. Frame de quem está
+//   tocando é rejeitado pelo floorOf do servidor (sem aceite,
+//   sem áudio).
 const crypto = require("crypto");
 const audit = require("./audit");
 
@@ -53,6 +64,11 @@ function authTimeoutMs() {
 // - touchPresence(userId) — conexão de áudio conta como presença
 // - onAudioReady(userId, ready) — handshake/prontidão do canal
 // - callSummaryFor(userId) -> resumo da chamada atual (p/ o ready)
+// - nearLiveConfig() -> { enabled, chunkMs, bufferMs, ... } (p/ o ready)
+// - privateCallRingConfig() -> { enabled, timeoutMs } (p/ o ready)
+// - onCapabilities(userId, capabilities) — declaração no auth
+// - onNearLiveMessage(user, msg, reply) — protocolo quase ao vivo
+// - onAudioDisconnect(userId) — última conexão do usuário caiu
 class AudioRelay {
   constructor(deps) {
     this.deps = deps;
@@ -65,11 +81,40 @@ class AudioRelay {
     return !!set && set.size > 0;
   }
 
+  // Conexão capaz de quase ao vivo = declarou capabilities.nearLive
+  // no auth. Sem declaração, nenhum pedaço é enviado (app antigo só
+  // recebe a mensagem final pelo caminho normal).
+  hasNearLiveConnection(userId) {
+    const set = this.connections.get(userId);
+    if (!set) return false;
+    for (const conn of set)
+      if (conn._audioState?.capabilities?.nearLive) return true;
+    return false;
+  }
+
+  // Envia JSON às conexões do usuário e devolve quantas receberam.
+  // nearLiveOnly: só conexões que declararam a capacidade; ouvinte
+  // lento demais (>512 KB pendentes) é pulado neste pedaço — ele
+  // pede o faltante com near-live-request em vez de atrasar todos.
+  sendJsonToUser(userId, obj, { nearLiveOnly = false } = {}) {
+    const set = this.connections.get(userId);
+    if (!set) return 0;
+    let sent = 0;
+    for (const conn of set) {
+      if (nearLiveOnly && !conn._audioState?.capabilities?.nearLive) continue;
+      if (nearLiveOnly && conn.bufferedAmount > 512 * 1024) continue;
+      conn.sendJson(obj);
+      sent++;
+    }
+    return sent;
+  }
+
   // Registra uma conexão WS recém-aceita (ainda sem autenticação).
   // Retorna os callbacks para o handleUpgrade de src/ws.js.
   accept() {
     const state = {
       user: null,           // preenchido na autenticação
+      capabilities: { nearLive: false, privateCallRing: false },
       conn: null,
       bucket: BUCKET_CAPACITY_BYTES,
       bucketAt: Date.now(),
@@ -133,7 +178,17 @@ class AudioRelay {
       }
       clearTimeout(state.authTimer);
       state.user = user;
-      console.log(`[audio] canal aberto e autenticado: ${user.name} (${user.role})`);
+      // Capacidade declarada pelo cliente: só quem declarou
+      // nearLive recebe pedaços do quase ao vivo.
+      state.capabilities = {
+        nearLive: msg.capabilities?.nearLive === true,
+        privateCallRing: msg.capabilities?.privateCallRing === true,
+      };
+      if (this.deps.onCapabilities)
+        this.deps.onCapabilities(user.id, state.capabilities);
+      console.log(`[audio] canal aberto e autenticado: ${user.name} (${user.role})` +
+        (state.capabilities.nearLive ? " [quase ao vivo]" : "") +
+        (state.capabilities.privateCallRing ? " [toque privada]" : ""));
       if (!this.connections.has(user.id)) this.connections.set(user.id, new Set());
       this.connections.get(user.id).add(state.conn);
       state.conn._audioState = state;
@@ -147,6 +202,12 @@ class AudioRelay {
         audioReady: true,
         call: this.deps.callSummaryFor ? this.deps.callSummaryFor(user.id) : null,
         audio: { format: "pcm_s16le", sampleRate: 16000, channels: 1, frameMs: 20, frameBytes: 640 },
+        // Quase ao vivo (aditivo): o servidor manda enabled/chunkMs/
+        // bufferMs; o cliente obedece. Cliente antigo ignora.
+        nearLive: this.deps.nearLiveConfig ? this.deps.nearLiveConfig() : null,
+        // Toque da privada (aditivo): enabled/timeoutMs do servidor.
+        privateCallRing: this.deps.privateCallRingConfig
+          ? this.deps.privateCallRingConfig() : null,
         recordingEnabled: audit.recordingEnabled(),
       });
       // Se alguém já está transmitindo no escopo dele, ele entra
@@ -154,8 +215,17 @@ class AudioRelay {
       // (o relay confere destinatários a cada frame).
       return;
     }
-    // Já autenticado: mensagens de texto do cliente são ignoradas
-    // (o controle é pelas APIs REST; escopo nunca vem do cliente).
+    // Já autenticado: quase ao vivo (v1.5.0) é o único protocolo de
+    // texto do cliente neste canal — e mesmo nele o servidor decide
+    // destino/isolamento a partir da sessão (ver src/near-live.js).
+    // Qualquer outra mensagem de texto é ignorada (o controle é
+    // pelas APIs REST; escopo de chamada nunca vem do cliente).
+    if (msg && typeof msg.type === "string" &&
+        msg.type.startsWith("near-live-") && this.deps.onNearLiveMessage) {
+      this.deps.touchPresence(state.user.id);
+      this.deps.onNearLiveMessage(state.user, msg,
+        (obj) => state.conn.sendJson(obj));
+    }
   }
 
   _onBinary(state, buffer) {
@@ -457,6 +527,9 @@ class AudioRelay {
     if (!this.hasConnection(state.user.id)) {
       if (this.deps.onAudioReady) this.deps.onAudioReady(state.user.id, false);
       this.endTransmission(state.user.id, "disconnected");
+      // Quase ao vivo: remetente sem canal = sessão cancelada.
+      if (this.deps.onAudioDisconnect)
+        this.deps.onAudioDisconnect(state.user.id);
     }
   }
 

@@ -78,7 +78,9 @@ test("config: modo message padrão, features, orientações e negociação", asy
   assert.equal(plain.json.audio.forCalls, true);
   assert.deepEqual(plain.json.clientGuidance.calls, { group: true, individual: true, autoJoinListen: true, toggleTalk: true,
     selectableParticipants: true, busyStatus: true, callWaiting: true,
-    operatorInterrupt: true, busyRecado: true });
+    operatorInterrupt: true, busyRecado: true, privateCallRing: true,
+    privateCallRingTimeoutMs: 30000, declarePrivateCallRingCapability: true,
+    ringAcceptReject: true, offerRecadoOnRejectOrTimeout: true });
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
     assert.equal(plain.json.features[f], true, f);
@@ -393,39 +395,56 @@ test("modo message: geral ao vivo recusado, chamadas funcionam; hybrid reativa o
   });
   assert.equal(upgradeOk, 101);
 
-  // SENTINELA_CALLS=0 desliga as chamadas e o canal no modo message.
+  // SENTINELA_CALLS=0 desliga as chamadas; o canal continua aberto
+  // p/ o quase ao vivo (v1.5.0), que só fecha com SENTINELA_NEAR_LIVE=0.
+  const tryUpgrade = () => new Promise((resolve) => {
+    const req = http.request({
+      host: "localhost", port, path: "/api/v1/audio",
+      headers: { Connection: "Upgrade", Upgrade: "websocket",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13" },
+    }, (res) => {
+      let data = "";
+      res.on("data", (c) => (data += c));
+      res.on("end", () => resolve({ status: res.statusCode, data }));
+    });
+    req.on("upgrade", (res, socket) => { socket.destroy(); resolve({ status: res.statusCode, data: "" }); });
+    req.on("error", () => resolve({ status: 0, data: "" }));
+    req.end();
+  });
   process.env.SENTINELA_CALLS = "0";
   try {
     const config = await call("/config");
     assert.equal(config.json.features.groupCall, false);
     assert.equal(config.json.features.privateCall, false);
     assert.equal(config.json.features.liveAudio, false);
-    assert.equal(config.json.audio.enabled, false);
+    assert.equal(config.json.features.nearLive, true);
+    assert.equal(config.json.audio.enabled, true); // canal p/ quase ao vivo
+    assert.equal(config.json.audio.forNearLive, true);
+    assert.equal((await tryUpgrade()).status, 101);
     assert.deepEqual(config.json.clientGuidance.calls, { group: false, individual: false, autoJoinListen: false, toggleTalk: false,
       selectableParticipants: false, busyStatus: false, callWaiting: false,
-      operatorInterrupt: false, busyRecado: false });
+      operatorInterrupt: false, busyRecado: false, privateCallRing: false,
+      privateCallRingTimeoutMs: 30000, declarePrivateCallRingCapability: true,
+      ringAcceptReject: false, offerRecadoOnRejectOrTimeout: false });
     for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
         "operatorInterrupt", "busyRecado"])
       assert.equal(config.json.features[f], false, f);
     const group = await call("/calls/group", { method: "POST", token: ivan.token });
     assert.equal(group.status, 403);
     assert.equal(group.json.error.code, "calls_disabled");
-    const upgrade = await new Promise((resolve) => {
-      const req = http.request({
-        host: "localhost", port, path: "/api/v1/audio",
-        headers: { Connection: "Upgrade", Upgrade: "websocket",
-          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-          "Sec-WebSocket-Version": "13" },
-      }, (res) => {
-        let data = "";
-        res.on("data", (c) => (data += c));
-        res.on("end", () => resolve({ status: res.statusCode, data }));
-      });
-      req.on("error", () => resolve({ status: 0, data: "" }));
-      req.end();
-    });
-    assert.equal(upgrade.status, 403);
-    assert.match(upgrade.data, /live_disabled/);
+    // Sem chamadas E sem quase ao vivo: canal fecha de vez.
+    process.env.SENTINELA_NEAR_LIVE = "0";
+    try {
+      const off = await call("/config");
+      assert.equal(off.json.features.nearLive, false);
+      assert.equal(off.json.audio.enabled, false);
+      const upgrade = await tryUpgrade();
+      assert.equal(upgrade.status, 403);
+      assert.match(upgrade.data, /live_disabled/);
+    } finally {
+      delete process.env.SENTINELA_NEAR_LIVE;
+    }
   } finally {
     delete process.env.SENTINELA_CALLS;
   }

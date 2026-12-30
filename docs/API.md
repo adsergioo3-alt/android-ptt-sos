@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.4.0
+# API do Sentinela XP (v1) — servidor v1.6.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -12,7 +12,10 @@ qualquer um deixa **recado ao ocupado**, represado até sair da chamada),
 **chamadas em grupo selecionável e individual** (em qualquer modo,
 inclusive sem central; vários grupos simultâneos, status ocupado,
 chamada em espera discreta e **interrupção pela central**, que pode
-entrar em qualquer chamada ou puxar o alvo urgente) e do **relay da voz ao vivo** num WebSocket
+entrar em qualquer chamada ou puxar o alvo urgente), da transmissão
+**quase ao vivo** (v1.5.0, preparada localmente: pedaços de PCM pelo
+mesmo WebSocket enquanto a pessoa fala, virando a mensagem normal no
+histórico ao encerrar — ver "Quase ao vivo") e do **relay da voz ao vivo** num WebSocket
 (`GET /api/v1/audio`) com PCM cru — sem WebRTC e sem TURN. Cada
 transmissão ao vivo e cada mensagem geram **registro consultável**
 (quem, quando, para quem, duração); gravar o áudio das transmissões
@@ -47,7 +50,7 @@ O cliente descobre tudo em **`GET /config`** — e o **`POST /join`
 devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
 
 ```json
-{ "version": "1.4.0",
+{ "version": "1.6.0",
   "protocolVersion": 2,
   "minSupportedProtocolVersion": 1,
   "communicationMode": "message",
@@ -58,13 +61,18 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
     "individualCall": true, "privateCalls": true, "audit": true,
     "recadoAoEntrar": true, "expiredSummary": true,
     "selectableGroupCall": true, "busyStatus": true,
-    "callWaiting": true, "operatorInterrupt": true, "busyRecado": true },
+    "callWaiting": true, "operatorInterrupt": true, "busyRecado": true,
+    "nearLive": true, "groupMessages": true,
+    "privateCallRing": true, "privateCallRinging": true },
   "capabilities": { "voiceMessageMaxBytes": 2097152,
     "voiceMessageTtlMs": 86400000, "voiceMessageAutoplayTtlMs": 7200000,
     "voiceMessageRetentionMs": 604800000,
     "voiceMessageMaxDurationSec": 60,
     "voiceMessageMimeTypes": ["audio/webm", "..."],
-    "privateCallTimeoutMs": 300000, "callTimeoutMs": 300000 },
+    "privateCallTimeoutMs": 300000, "callTimeoutMs": 300000,
+    "nearLive": { "enabled": true, "chunkMs": 500, "bufferMs": 1500,
+      "maxDurationSec": 60, "format": "pcm_s16le", "sampleRate": 16000,
+      "channels": 1, "scopes": ["general", "private", "group"] } },
   "clientGuidance": { "primaryAction": "record-message",
     "recordToggle": true, "autoplayMessages": true,
     "beepBeforeMessage": true, "maxDurationSec": 60,
@@ -76,10 +84,17 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
                "autoJoinListen": true, "toggleTalk": true,
                "selectableParticipants": true, "busyStatus": true,
                "callWaiting": true, "operatorInterrupt": true,
-               "busyRecado": true } },
+               "busyRecado": true },
+    "nearLive": { "enabled": true, "chunkMs": 500, "bufferMs": 1500,
+                  "declareCapability": true,
+                  "destinations": ["general", "private", "group"],
+                  "recadoUsesNearLive": false,
+                  "suppressAutoplayByMessageId": true } },
   "negotiation": { "clientProtocolVersion": 2, "compatible": true,
     "updateRecommended": false, "updateRequired": false, "message": "..." },
   "audio": { "enabled": true, "forGeneralLive": false, "forCalls": true,
+    "forNearLive": true,
+    "nearLive": { "enabled": true, "chunkMs": 500, "bufferMs": 1500 },
     "transport": "websocket",
     "path": "/api/v1/audio", "format": "pcm_s16le", "sampleRate": 16000,
     "channels": 1, "frameMs": 20, "frameBytes": 640 },
@@ -88,8 +103,11 @@ devolve o mesmo snapshot** no campo `config`, para entrar já sabendo:
   "callsEnabled": true,
   "voiceMessage": { "maxBytes": 2097152, "ttlMs": 86400000,
     "autoplayTtlMs": 7200000, "retentionMs": 604800000, "maxDurationSec": 60,
-    "mimeTypes": ["audio/webm", "..."], "scopes": ["general", "private"],
-    "receipts": true, "replay": true } }
+    "mimeTypes": ["audio/webm", "..."],
+    "scopes": ["general", "private", "group"],
+    "receipts": true, "replay": true },
+  "nearLive": { "enabled": true, "chunkMs": 500, "bufferMs": 1500 },
+  "privateCallRing": { "enabled": true, "timeoutMs": 30000 } }
 ```
 
 Regra para o cliente: **não fixe comportamento no aplicativo** — monte
@@ -248,6 +266,10 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
     (`?to=operator`, ou `?scope=private` sem `to`). Colaborador para
     outro colaborador pelo nome é recusado
     (`403 private_recipient_not_allowed`).
+  - **Grupo selecionado** (`scope: "group"`, v1.5.0): só nasce do
+    quase ao vivo p/ participantes online escolhidos; a mensagem
+    traz `recipientKeys`/`recipients` e só eles veem/baixam/confirmam
+    (isolamento igual ao privado). Ver "Quase ao vivo".
 - **Isolamento no servidor:** terceiro não lista, não baixa, não
   confirma e não vê status de privado alheio (`403 not_recipient`).
   Quem baixa o áudio: destinatário(s) e remetente (replay) — a
@@ -365,6 +387,137 @@ para enviar PCM no geral, `POST /ptt/stop` ao desligar.
   cliente web mostra um único botão de ouvir — no Android (foreground
   service) a reprodução é automática de verdade.
 
+## Quase ao vivo — regras (v1.5.0, preparado localmente, não publicado)
+
+No modo `message`, a mensagem de voz pode ser enviada **em pedaços
+numerados enquanto a pessoa ainda fala**: quem está online e declarou
+a capacidade ouve com ~`bufferMs` de atraso (padrão 1500 ms), e ao
+encerrar o servidor monta o WAV e cria a **mensagem normal no
+histórico** — mesmas regras da gravada (validade de autoplay de 2 h,
+TTL do áudio, fila offline, receipts por destinatário, replay,
+cancelamento enquanto ninguém ouviu). **Recado NÃO usa quase ao
+vivo** (continua gravado e enviado de uma vez, `recado=1`). O
+servidor manda `enabled`/`chunkMs`/`bufferMs` no `/config`
+(`features.nearLive`, `capabilities.nearLive`,
+`clientGuidance.nearLive`, `audio.nearLive`/`audio.forNearLive` e o
+campo aditivo `nearLive`); **o cliente obedece** — não fixe os
+valores no aplicativo. Desligável com `SENTINELA_NEAR_LIVE=0`
+(`chunkMs`: `SENTINELA_NEAR_LIVE_CHUNK_MS`, padrão 500;
+`bufferMs`: `SENTINELA_NEAR_LIVE_BUFFER_MS`, padrão 1500). Com o
+quase ao vivo ligado, o canal de áudio abre também no modo `message`
+p/ ouvir os pedaços; desligado (e sem chamadas/ao vivo), o upgrade
+volta a ser recusado. Cliente sem a capacidade usa o caminho
+gravado de sempre (fallback).
+
+**Capacidade declarada no auth:** só recebe pedaços quem declarou
+no WebSocket `/api/v1/audio`:
+
+```json
+{ "type": "auth", "token": "...", "capabilities": { "nearLive": true } }
+```
+
+Aplicativo antigo (sem `capabilities`) **não recebe pedaço nenhum** —
+recebe a mensagem final normalmente (`voice-message-pending`/fila do
+join). A resposta `ready` traz `nearLive: {enabled, chunkMs,
+bufferMs, ...}` (aditivo; cliente antigo ignora).
+
+**Protocolo (texto JSON no mesmo WS; PCM16 16 kHz mono em base64):**
+
+| direção | mensagem |
+|---------|----------|
+| remetente → servidor | `{ "type": "near-live-start", "destination": { "scope": "general" } }` ou `{ "scope": "private", "to": "<nome\|operator>" }` ou `{ "scope": "group", "participants": ["<nomes>"] }` (`participants` só p/ `group`) |
+| servidor → remetente | `{ "type": "near-live-started", "txId": "...", "chunkMs": 500, "bufferMs": 1500 }` ou `{ "type": "near-live-error", "code": "...", "message": "..." }` |
+| servidor → destinatários capazes | `{ "type": "near-live-start", "txId", "from", "fromId", "scope", "chunkMs", "bufferMs" }` |
+| remetente → servidor | `{ "type": "near-live-chunk", "txId", "seq": 0, "pcm": "<base64, ~0,5 s = 16000 bytes>" }`, em ordem, `seq` a partir de 0; o último pedaço pode ser menor |
+| servidor → destinatários capazes | `{ "type": "near-live-chunk", "txId", "seq", "pcm" }` (repasse imediato; o servidor guarda cópia) |
+| servidor → remetente | `{ "type": "near-live-ack", "txId", "seq" }` por pedaço aceito |
+| receptor → servidor | `{ "type": "near-live-request", "txId", "seqs": [3, 4] }` — pede os que faltaram |
+| servidor → só quem pediu | reenvio dos `near-live-chunk` pedidos, **só se for destinatário** da transmissão; terceiro não recebe nada |
+| remetente → servidor | `{ "type": "near-live-end", "txId", "totalChunks": N }` |
+| servidor → remetente | faltando pedaço: `{ "type": "near-live-missing", "txId", "seqs": [...] }` e aguarda — reenvie os faltantes da sua cópia e mande `near-live-end` de novo |
+| servidor → destinatários capazes | completo: `{ "type": "near-live-end", "txId", "messageId" }` |
+| servidor → remetente | `{ "type": "near-live-ended", "txId", "messageId", "message": {...} }` (confirmação aditiva) |
+| remetente → servidor | `{ "type": "near-live-cancel", "txId" }` — cancela **sem criar mensagem** |
+| servidor → destinatários / remetente | `{ "type": "near-live-cancel", "txId", "reason" }` / `{ "type": "near-live-cancelled", "txId" }` |
+
+**Destinos e isolamento (decididos no servidor):**
+
+- **`general`**: todos os outros. Quem está em chamada não ouve os
+  pedaços (recebe só a mensagem final como pendente normal); quem
+  entrar depois pega a mensagem final na fila, dentro da validade.
+- **`private`**: mesmas regras da mensagem privada —
+  colaborador → central (`to: "operator"`), central → colaborador
+  pelo nome (online ou **offline**: offline recebe a mensagem final
+  na fila). Colaborador → colaborador é recusado
+  (`private_recipient_not_allowed`).
+- **`group`**: selecionados **online** pelo nome
+  (`participants`), isolamento total — só eles ouvem os pedaços e só
+  eles veem a mensagem final. Nome offline/desconhecido recusa o
+  start (`participant_offline`); nome ambíguo (central e colaborador
+  com o mesmo nome online), `ambiguous_participant`. Selecionado
+  ocupado não ouve os pedaços, mas continua destinatário da
+  mensagem final. A mensagem final nasce com `scope: "group"`,
+  `recipientKeys` (chaves papel+nome dos selecionados) e
+  `recipients: [{name, role, normalized, key}]`; cliente antigo só
+  vê a mensagem se for um dos destinatários (terceiro não lista,
+  não baixa, não confirma — `403 not_recipient`, igual ao privado).
+  Grupo **não** é criado por `POST /messages` — só pelo quase ao vivo.
+- Remetente em chamada não inicia (`sender_busy`): quase ao vivo é
+  do modo mensagem, fora de chamada. Um quase ao vivo por remetente
+  (`near_live_busy` no segundo start).
+
+**Mensagem final e receipts:** ao completar, o servidor monta o WAV
+(PCM concatenado na ordem dos `seq`), guarda como mensagem normal
+(`kind: "message"`, `mime: "audio/wav"`, `durationSec` calculado,
+`nearLive: true`, `nearLiveTxId: txId` — campos aditivos) e dispara
+o evento normal `voice-message-pending` p/ os destinatários online
++ `voice-message-status` p/ central/remetente. Quem ouviu os
+pedaços já entra com receipt **`delivered`**; confirma **`played`**
+pela API existente (`POST /messages/{id}/played`) ao terminar de
+tocar, e **suprime o autoplay duplicado** da mensagem final pelo
+`messageId` (do `near-live-end`) ou pelo `nearLiveTxId` do resumo —
+cobre a corrida entre o evento SSE e o fim no WS. Quem não ouviu os
+pedaços (app antigo, offline, ocupado, sem canal) recebe e toca a
+mensagem final como sempre. Se a recepção ficar incompleta (faltante
+que não chega), o cliente deve **não** suprimir: ouve a mensagem
+final inteira pelo autoplay.
+
+**Limites:** duração máxima 60 s (total de PCM e `seq` limitados
+pelo `chunkMs`); pedaço até ~1,25× o tamanho esperado
+(`chunkMs × 32` bytes), par e não vazio, base64 válido
+(`invalid_chunk`); taxa por sessão em balde de fichas (rajada de
+4 s de áudio, reposição de 2× o tempo real — excesso é
+`rate_limited`, guarde a cópia e reenvie o faltante); sessão ociosa
+sem pedaço por 15 s (`SENTINELA_NEAR_LIVE_IDLE_MS`) ou acima do teto
+de sessão de 90 s (`SENTINELA_NEAR_LIVE_MAX_SESSION_MS`) é cancelada
+sem criar mensagem (`session_timeout`, destinatários recebem
+`near-live-cancel`); remetente que cai/sai cancela a sessão do mesmo
+jeito. Pedaço repetido idêntico é confirmado de novo sem repassar
+duplicado; mesmo `seq` com conteúdo diferente é `chunk_conflict`
+(vale o primeiro). `near-live-end` repetido depois de finalizar
+devolve o mesmo `messageId`. Erros de pedaço trazem `seq`; erros da
+sessão, não — o cliente trata os primeiros como recuperáveis
+(reenvio no `near-live-missing`) e os segundos como fim da tentativa.
+Códigos: `near_live_disabled`, `near_live_busy`,
+`invalid_destination`, `recado_not_supported`, `sender_busy`,
+`private_recipient_not_allowed`, `invalid_recipient`,
+`invalid_participants`, `participant_offline`,
+`ambiguous_participant`, `unknown_tx`, `not_sender`,
+`invalid_chunk`, `chunk_conflict`, `too_long`, `rate_limited`,
+`invalid_total_chunks`, `session_timeout`, `finalize_failed`.
+
+**Por que PCM e não Opus (por enquanto):** PCM16 16 kHz é o formato
+que o canal de áudio já usa e é confiável em todos os clientes
+(web/Android/desktop) sem codec, sem dependência e sem CPU de
+codificação no servidor — o WAV final toca em qualquer player e o
+pedaço é só agrupar os frames de 20 ms que a captura já produz.
+Opus economizaria banda (~256 kbps por ouvinte em PCM contra
+~16–32 kbps), mas exige encoder/decoder compatível em cada cliente,
+mux p/ o arquivo final tocável e negociação de formato com os apps
+antigos — fica p/ depois, como evolução aditiva atrás de uma nova
+capacidade declarada no auth (ex.: `capabilities.nearLiveOpus`),
+sem quebrar quem fala PCM.
+
 ## Chamadas em grupo e individual — regras (v1.3.0)
 
 Capacidade aditiva em **qualquer modo** (inclusive `message` sem
@@ -452,6 +605,14 @@ revelar participantes de chamada alheia; `status` continua
     offline: `404 peer_offline`; chamador ocupado (colaborador, ou
     central p/ alvo livre sem urgência): `409 caller_busy`.
     **Terceiro nunca recebe áudio nem eventos da sessão.**
+  - **Toque (v1.6.0):** se o alvo livre declarou a capacidade
+    `privateCallRing`, a sessão nasce `state:"ringing"` (ver
+    "Chamada privada com toque" abaixo) e a resposta traz
+    `{state:"ringing", ringing:true, sessionId, timeoutMs, call}`;
+    sem a capacidade (cliente antigo), entra direto como antes
+    (`state:"active"`). Central chamando livre também toca, com
+    `priority:true` — não entra muda. Interrupção explícita
+    (`urgent`/puxar/entrar em chamada existente) continua direta.
 - **Resumo (summary)** em respostas e eventos:
   `{ "id", "type": "group"|"individual", "startedBy": {"id","name","role"},
   "startedAt", "participants": [{"id","name","role","audioReady"}],
@@ -515,24 +676,132 @@ revelar participantes de chamada alheia; `status` continua
   `201 {call, interrupted:true, mode:"pull"}`. Com chamadas ligadas
   funciona também no modo `message`.
 
+## Chamada privada com toque — ringing (v1.6.0, local, não publicado)
+
+Preparada **localmente** junto com a web simples de uma tela; **nada
+foi publicado** (no ar continua a versão anterior) e o Android não
+foi alterado por esta etapa — o contrato abaixo é o que o cliente
+novo deve implementar para tocar/aceitar (inclusive pelo botão do
+headset, que só chama o endpoint de aceitar).
+
+- **Capacidade:** o destinatário declara `privateCallRing` para
+  receber toque em vez de entrar direto. Formas aceitas (aditivas):
+  `POST /join` com `{ "capabilities": { "privateCallRing": true } }`
+  (ou `"privateCallRing": true` no topo), `POST /heartbeat` com o
+  mesmo formato, ou no auth do WebSocket `/audio`:
+  `{ "type": "auth", "token": "...",
+     "capabilities": { "nearLive": true, "privateCallRing": true } }`.
+  A presença expõe `capabilities: { "privateCallRing": boolean }`.
+  **Sem declarar (cliente antigo), a chamada entra direto** como
+  antes — compatibilidade total.
+- **Config:** `protocolVersion` continua **2** (aditivo). `/config`
+  (e o snapshot do `/join`) expõe
+  `"privateCallRing": { "enabled": true, "timeoutMs": 30000 }` no
+  topo e em `capabilities.privateCallRing`,
+  `features.privateCallRing`/`features.privateCallRinging` e
+  `clientGuidance.calls.privateCallRing` (+ timeout, declarar
+  capacidade, aceitar/recusar, oferecer recado). O `ready` do WS
+  também traz `privateCallRing {enabled, timeoutMs}`.
+- **Estados:** individual/privada nova p/ destinatário capaz nasce
+  `ringing`; vira `active` só no aceite. Grupo **nunca** toca:
+  selecionados entram direto ouvindo. Enquanto toca, os dois estão
+  **ocupados** p/ terceiros (`busy:true`, sem revelar o par):
+  terceiro chamando o destinatário recebe `409 target_busy`, quem
+  chama chamando outra pessoa recebe `409 caller_busy`, e recado ao
+  ocupado continua represado. **Áudio/floor só após aceite:**
+  `POST /calls/{id}/ptt/start` (e o botão geral) responde
+  `granted:false, code:"call_ringing"` e frames PCM são rejeitados.
+- **Eventos SSE** (só o par; terceiro não recebe toque nem áudio):
+  - `call-ringing` → destinatário: `{ call, sessionId, callId,
+    state:"ringing", ringing:true, from/caller {id,name,role},
+    to/recipient, priority, priorityLevel:"high"|"normal",
+    timeoutMs, ringTimeoutMs, expiresAt, ringExpiresAt }`.
+    Toque da central vem com `priority:true`/`"high"`.
+  - `call-ringing-state` → quem chamou (mostrar "Chamando...
+    aguardando aceitar"), mesmo formato.
+  - `call-accepted` → os dois, seguido de `call-started` (e, na
+    privada legada, `private-call-incoming`/`private-call-started`
+    só então). Antes do aceite **não** há `call-started`.
+  - `call-rejected` / `call-timeout` / `call-cancelled` → os dois,
+    com `{ call, sessionId, reason, outcome, canLeaveRecado,
+    offerRecado, recadoFor }` (legada também `private-call-ended`;
+    sem `call-ended`). Recusada/timeout: quem chamou oferece
+    **recado** pelo caminho existente
+    `POST /messages?to=<nome>&recado=1` — o servidor concede uma
+    janela de **10 minutos**, só p/ quem chamou e só p/ aquela
+    pessoa (consumida ao enviar; funciona mesmo se ela sair —
+    toca ao entrar). Fora da janela vale a regra normal do recado.
+  - Reconexão da mesma identidade durante o toque reenvia
+    `call-ringing`/`call-ringing-state` (timeout **não** reinicia);
+    `/join`, `/heartbeat`, `/presence`, `connected` e
+    `GET /calls/current` trazem `ringingCall` quando tocando.
+    `POST /calls/{id}/delivered` confirma que o toque chegou, mas
+    **não** é aceite e não libera áudio.
+- **Endpoints:**
+  - `POST /calls/{id}/accept` — só o destinatário aceita →
+    `200 {state:"active", sessionId, call}`. Chamador/terceiro:
+    `403 recipient_only`.
+  - `POST /calls/{id}/reject` — só o destinatário recusa →
+    `200 {state:"rejected", ...}` (`403 recipient_only` p/ outros).
+  - `POST /calls/{id}/cancel` — só quem chamou cancela enquanto
+    toca → `200 {state:"cancelled", ...}` (`403 caller_only`).
+  - Aliases: `POST /calls/{id}/ringing/accept|reject|cancel`.
+  - Chamada inexistente/já resolvida: `404 call_not_found`;
+    existente mas não tocando: `409 call_not_ringing`.
+  - `end`/`leave` durante o toque também resolvem (recusar/
+    cancelar/interromper conforme quem pede). Destinatário que
+    some/sai = recusada; chamador que some/sai = cancelada.
+- **Central:** chamada normal p/ pessoa livre **toca com
+  prioridade** (não entra muda). Interrupção explícita continua
+  **direta**: `urgent/interrupt` puxando ocupado, entrar na chamada
+  existente do alvo, privada legada p/ ocupado e grupo. Se a
+  central entra numa individual ainda tocando de terceiros, a
+  sessão ativa direto (`call-accepted` por interrupção +
+  `call-interrupted`) e a central entra como terceiro participante.
+- **Timeout:** `PRIVATE_CALL_RING_TIMEOUT_MS` (padrão **30000**,
+  teto interno 10 min); vencido sem aceite → `call-timeout` p/ os
+  dois e oferta de recado. `SENTINELA_PRIVATE_CALL_RING=0` desliga
+  o toque (volta a entrar direto); `SENTINELA_CALLS=0` também.
+- **Auditoria:** `callLog` ganha `state`, `priority`, `caller`,
+  `recipient`, `ringStartedAt`, `ringTimeoutMs`, `ringExpiresAt`,
+  `acceptedAt`, `ringOutcome` e `ringEvents[]`
+  (`{at, outcome, by, reason}` com ringing/accepted/rejected/
+  timeout/cancelled); `audit.jsonl` ganha linhas
+  `private-call-ringing|accepted|rejected|timeout|cancelled`
+  (fora da listagem/CSV de transmissões).
+- **Limitações:** o toque vive em memória — reiniciar o servidor
+  perde chamadas tocando (presença/chamadas já eram em memória);
+  o alerta sonoro da web depende da política de autoplay do
+  navegador (sem gesto prévio pode não tocar, mas a tela
+  Aceitar/Recusar aparece); cliente que não declara a capacidade
+  continua entrando direto; aceite pelo botão do headset depende
+  do cliente Android chamar `/accept` (não implementado aqui).
+  **Nada publicado:** validar em aparelho real antes de subir.
+
 ## Canal de áudio (voz ao vivo pelo servidor)
 
-Disponível quando `features.liveAudio`/`audio.enabled` forem `true`:
-voz geral nos modos `live`/`hybrid` (`audio.forGeneralLive`) e/ou
-chamadas em qualquer modo (`audio.forCalls`). No modo `message` com
-chamadas ligadas, abra o canal **para a chamada** (ao receber
-`call-started` ou ao iniciar uma): frame fora de sessão ativa é
-rejeitado e registrado. Sem canal nenhum (message +
-`SENTINELA_CALLS=0`), o upgrade é recusado com `403` + JSON
+Disponível quando `audio.enabled` for `true`: voz geral nos modos
+`live`/`hybrid` (`audio.forGeneralLive`), chamadas em qualquer modo
+(`audio.forCalls`) e/ou quase ao vivo (`audio.forNearLive`, v1.5.0).
+No modo `message`, abra o canal **para a chamada** (ao receber
+`call-started` ou ao iniciar uma) e **p/ ouvir o quase ao vivo**:
+frame binário fora de sessão ativa continua rejeitado e registrado;
+as mensagens de texto `near-live-*` seguem o protocolo da seção
+"Quase ao vivo". Sem canal nenhum (message + `SENTINELA_CALLS=0` +
+`SENTINELA_NEAR_LIVE=0`), o upgrade é recusado com `403` + JSON
 `live_disabled` — leia o `/config` antes.
 
 - **Transporte:** WebSocket (RFC 6455) no mesmo serviço, upgrade em
   `GET /api/v1/audio` (`wss://` atrás de HTTPS). Implementado em
   `src/ws.js`, sem dependências.
 - **Autenticação:** primeira mensagem de texto JSON, em até 5 s:
-  `{ "type": "auth", "token": "<token do /join>" }`. Resposta
+  `{ "type": "auth", "token": "<token do /join>",
+  "capabilities": { "nearLive": true } }` (`capabilities` é aditivo:
+  só quem declara `nearLive` recebe os pedaços do quase ao vivo).
+  Resposta
   `{ "type": "ready", "user": {...}, "audioReady": true,
   "call": summary|null, "audio": {...},
+  "nearLive": { "enabled": true, "chunkMs": 500, "bufferMs": 1500 },
   "recordingEnabled": false }` ou erro `unauthorized` e fecha.
   Autenticar marca `audioReady` no servidor (e emite `call-updated`
   se estiver em chamada); fechar a última conexão desmarca.
@@ -658,8 +927,9 @@ Snapshot completo do modo/features/limites/orientações/negociação
 `OPERATOR_PASSWORD`; não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
-`{ "ok": true, "version": "1.4.0", "protocolVersion": 2,
-"communicationMode": "message", "callsEnabled": true }`
+`{ "ok": true, "version": "1.5.0", "protocolVersion": 2,
+"communicationMode": "message", "callsEnabled": true,
+"nearLiveEnabled": true }`
 
 ### GET /room — sala, quem está online e quem fala (sem token)
 `{ "room": {...}, "online": [{ "id", "name", "role", "status",
@@ -745,7 +1015,9 @@ Erros: `400 invalid_participants`, `409 caller_busy`,
 ### POST /calls/individual — chamada individual com uma pessoa
 `{ "toId": "ID" }` ou `{ "to": "Nome" }`, opcionais
 `"urgent": true` / `"interrupt": true` (só têm efeito p/ central).
-Alvo livre → `201 {call}`. Alvo ocupado: colaborador →
+Alvo livre → `201 {call, state, sessionId, timeoutMs}` (`state:"ringing"`
+se o alvo declarou `privateCallRing`; `"active"` se cliente antigo).
+Alvo ocupado: colaborador →
 `409 target_busy {busy:true, target, canLeaveRecado:true}` +
 `call-waiting` ao alvo; central sem urgência **entra** na chamada do
 alvo → `200 {call, interrupted:true, mode:"join"}`; central urgente
@@ -774,6 +1046,17 @@ Erros: `403 operator_only`, `403 calls_disabled`,
 `404 peer_offline`, `400 invalid_target`, `409 operator_busy`
 (central em chamada chamando alvo livre).
 
+### POST /calls/{id}/accept — destinatário aceita a chamada tocando (v1.6.0)
+Só o destinatário → `200 {state:"active", sessionId, call}` +
+`call-accepted`/`call-started` ao par. Outros: `403 recipient_only`;
+não tocando: `409 call_not_ringing`; resolvida: `404 call_not_found`.
+### POST /calls/{id}/reject — destinatário recusa a chamada tocando (v1.6.0)
+Só o destinatário → `200 {state:"rejected", canLeaveRecado:true,
+recadoFor, call}` + `call-rejected` ao par.
+### POST /calls/{id}/cancel — quem chamou cancela enquanto toca (v1.6.0)
+Só o chamador → `200 {state:"cancelled", call}` + `call-cancelled`
+ao par. Outros: `403 caller_only`. Aliases dos três:
+`/calls/{id}/ringing/accept|reject|cancel`.
 ### GET /calls/current — sua chamada atual, grupo ou individual (ou `{ "call": null }`)
 ### POST /calls/{id}/ptt/start e /ptt/stop — falar/parar dentro da chamada
 `{ "granted", "speaker", "callId", "scope": "group"|"individual" }`
@@ -840,7 +1123,7 @@ Mais recentes primeiro; `{ "messages": [...], "total": N,
 "expiredSummary": {...} }` (resumo de quem pediu).
 - Central sem filtro: **todas** (uso de acompanhamento/auditoria).
 - Colaborador, ou central com `?mine=1`: só enviadas + recebidas dele.
-- Filtros: `?scope=general|private`, `?kind=message|recado`,
+- Filtros: `?scope=general|private|group`, `?kind=message|recado`,
   `?status=pending|delivered|played|expired|cancelled`,
   `?direction=sent|received`, `?person=<nome parcial>` (remetente,
   destinatário ou quem ouviu), `?limit=N` (padrão 100, máx. 500).
@@ -916,6 +1199,12 @@ Sem gravação: `404 recording_unavailable`.
 | `call-floor`              | `callId`, `speaker`, `call` | participantes    |
 | `call-ended`              | `call`, `reason` (`left`/`removed`/`interrupted`/...) | participantes (quem saiu/removido/puxado recebe o próprio, com `groupContinues` no grupo) |
 | `call-waiting`            | `from`, `kind`, `callId` (grupo), `message` | só o ocupado (discreto, sem interromper áudio) |
+| `call-ringing`            | `call`, `sessionId`, `from/caller`, `priority`, `timeoutMs`, `expiresAt` | só o destinatário (v1.6.0) |
+| `call-ringing-state`      | idem | só quem chamou ("Chamando...") |
+| `call-accepted`           | `call`, `sessionId`, `acceptedAt` | só o par; depois vem `call-started` |
+| `call-rejected`           | `call`, `sessionId`, `reason`, `canLeaveRecado`, `recadoFor` | só o par |
+| `call-timeout`            | idem | só o par (sem resposta) |
+| `call-cancelled`          | idem | só o par |
 | `call-interrupted`        | `mode` (`join`/`pull`), `by`, `target`, `callId`, `fromCallId`, `toCallId`, `message` | envolvidos na interrupção da central |
 | `private-call-incoming`   | `call`                    | só o colaborador (legado) |
 | `private-call-started`    | `call`                    | só o operador (legado) |
@@ -927,9 +1216,13 @@ Sem gravação: `404 recording_unavailable`.
 | `voice-message-status`    | `message` (com receipts)  | central + remetente |
 | `voice-message-cancelled` | `message`                 | destinatários + central + remetente |
 
-No canal de áudio (WebSocket): `ready` (com `audioReady` e `call`),
-`error`, `tx-start`, `tx-status` (destinatários prontos/ausentes do
-transmissor), `tx-end` e frames binários.
+No canal de áudio (WebSocket): `ready` (com `audioReady`, `call` e
+`nearLive`), `error`, `tx-start`, `tx-status` (destinatários
+prontos/ausentes do transmissor), `tx-end`, frames binários e as
+mensagens do quase ao vivo (`near-live-started`/`near-live-start`,
+`near-live-chunk`, `near-live-ack`, `near-live-missing`,
+`near-live-end`/`near-live-ended`, `near-live-cancel`/
+`near-live-cancelled`, `near-live-error` — ver "Quase ao vivo").
 Todo evento SSE/poll tem `seq` crescente e `ts` ISO.
 
 ## Erros
@@ -951,7 +1244,8 @@ Códigos: `invalid_name` (400), `invalid_role` (400),
 `recado_operator_only` (403),
 `cancel_not_allowed` (403), `live_disabled` (403),
 `calls_disabled` (403), `end_not_allowed` (403),
-`participants_not_allowed` (403),
+`participants_not_allowed` (403), `recipient_only` (403),
+`caller_only` (403), `call_not_ringing` (409),
 `peer_offline` (404), `call_not_found` (404), `not_found` (404),
 `message_not_found` (404), `audit_not_found` (404),
 `recording_unavailable` (404), `operator_busy` (409),
@@ -1057,9 +1351,16 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
 | `PORT` | porta HTTP (padrão 3000) |
 | `SENTINELA_MODE` | `message` (padrão) \| `live` \| `hybrid` — modo de comunicação |
 | `SENTINELA_CALLS` | chamadas em grupo/individual: ligadas por padrão em qualquer modo; `0` desliga |
+| `SENTINELA_NEAR_LIVE` | quase ao vivo (v1.5.0): ligado por padrão; `0` desliga (clientes voltam ao caminho gravado) |
+| `SENTINELA_NEAR_LIVE_CHUNK_MS` | tamanho do pedaço do quase ao vivo em ms (padrão 500; o servidor manda no `/config`) |
+| `SENTINELA_NEAR_LIVE_BUFFER_MS` | buffer de reprodução do quase ao vivo em ms (padrão 1500; idem) |
+| `SENTINELA_NEAR_LIVE_IDLE_MS` | ociosidade até cancelar a sessão quase ao vivo (padrão 15000) |
+| `SENTINELA_NEAR_LIVE_MAX_SESSION_MS` | teto absoluto da sessão quase ao vivo (padrão 90000) |
 | `ROOM_PIN` | PIN de entrada dos colaboradores (opcional, recomendado na internet) |
 | `OPERATOR_PASSWORD` | senha da central; **sem ela, papel operator indisponível** |
 | `PRIVATE_CALL_TIMEOUT_MS` | inatividade até encerrar a chamada (grupo/individual/privada; padrão 300000 = 5 min) |
+| `PRIVATE_CALL_RING_TIMEOUT_MS` | toque da chamada privada até `call-timeout` (v1.6.0; padrão 30000) |
+| `SENTINELA_PRIVATE_CALL_RING` | toque da privada: ligado por padrão; `0` volta a entrar direto |
 | `VOICE_MESSAGE_MAX_BYTES` | tamanho máximo da mensagem (padrão 2097152 = 2 MB) |
 | `VOICE_MESSAGE_TTL_MS` | validade do áudio da normal p/ ouvir/replay antes de expirar (padrão 86400000 = 24 h) |
 | `VOICE_MESSAGE_AUTOPLAY_TTL_MS` | validade de autoplay da normal: passou sem ouvir, não toca sozinha p/ aquele destinatário (padrão 7200000 = 2 h; recado não tem essa validade) |
@@ -1115,6 +1416,24 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
   (detectar voz, pedir floor, fechar após silêncio; nunca enviar sem
   floor). Sair/encerrar volta ao modo mensagem. Mostre o `tx-status`
   (prontos/ausentes) para quem transmite.
+- **Chamada privada com toque (v1.6.0):** declare
+  `capabilities.privateCallRing` no `/join` (e no auth do WS);
+  ao receber `call-ringing`, toque o alerta, mostre Aceitar/
+  Recusar (botão do headset = `POST /calls/{id}/accept`) e só abra
+  o áudio após `call-accepted`/`call-started`; chamando, mostre
+  "Chamando..." com Cancelar (`/cancel`); recusada/sem resposta,
+  ofereça recado. Grupo continua entrando direto; interrupção da
+  central continua direta. Sem declarar, entra direto (legado).
+- **Quase ao vivo (v1.5.0):** se `features.nearLive` ligado, no modo
+  mensagem (sem recado) capture PCM16 16 kHz, declare
+  `capabilities.nearLive` no auth do WS, envie pedaços numerados de
+  `chunkMs` mantendo cópia, reenvie os `near-live-missing` e encerre
+  com `totalChunks`; ouvindo, toque com `bufferMs` de atraso, peça
+  faltantes com `near-live-request`, confirme `played` ao terminar
+  e suprima o autoplay duplicado pelo `messageId`/`nearLiveTxId`.
+  Recado e fallback (desligado/sem WS) pelo caminho gravado. Grupo
+  de selecionados online é `destination.scope: "group"` com
+  `participants` (nomes). Contrato completo em "Quase ao vivo".
 - **Modos live/hybrid:** além das chamadas, o floor geral
   (`POST /ptt/start`) com o mesmo WebSocket/PCM e jitter buffer
   ~60–100 ms.

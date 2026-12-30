@@ -56,7 +56,7 @@ const auditEntries = () => fs.readFileSync(path.join(dataDir, "audit.jsonl"), "u
 test("config expõe recado/expiredSummary/autoplay (padrão 2h) e resumo vazio", async () => {
   delete process.env.VOICE_MESSAGE_AUTOPLAY_TTL_MS;
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.4.0");
+  assert.equal(config.version, "1.6.0");
   assert.equal(config.protocolVersion, 2);
   assert.equal(config.features.recadoAoEntrar, true);
   assert.equal(config.features.expiredSummary, true);
@@ -271,6 +271,6 @@ test("cliente web: botão Recado, modo armado, resumo e destaque", () => {
   assert.match(app, /showExpiredSummary\(joined\.expiredSummary\)/);
   assert.match(app, /Recado de \$\{message\.sender\.name\}/); // destaque ao ouvir
   assert.match(app, /autoplayEligible === false/);  // fila velha não toca
-  assert.match(css, /#messageList li\.recado/);
+  assert.match(app, /Recado esperando/);
   assert.match(css, /#messageList li\.expired/);
 });

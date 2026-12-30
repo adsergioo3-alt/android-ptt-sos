@@ -183,7 +183,9 @@ test("config: chamadas ligadas no modo message, guidance completa", async () => 
   assert.equal(json.audio.forCalls, true);
   assert.deepEqual(json.clientGuidance.calls, { group: true, individual: true, autoJoinListen: true, toggleTalk: true,
     selectableParticipants: true, busyStatus: true, callWaiting: true,
-    operatorInterrupt: true, busyRecado: true });
+    operatorInterrupt: true, busyRecado: true, privateCallRing: true,
+    privateCallRingTimeoutMs: 30000, declarePrivateCallRingCapability: true,
+    ringAcceptReject: true, offerRecadoOnRejectOrTimeout: true });
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
     assert.equal(json.features[f], true, f);
