@@ -1,4 +1,4 @@
-// Cliente web Sentinela XP v1.10.0: sala simples e tela exclusiva de Chamadas;
+// Cliente web Sentinela XP v1.11.0: sala simples e tela exclusiva de Chamadas;
 // única simples p/ painel estreito — estado em palavra simples
 // (Livre/Gravando/Chamando/Ocupado), FALAR retangular no topo, no
 // máximo 3 ações secundárias (Chamar grupo, Participantes e, p/ a
@@ -461,7 +461,7 @@ function canIndividualMessage(u) {
 function armIndividualMessage(u) {
   if (!canIndividualMessage(u)) return;
   clearRecadoMode();
-  if (me.role === "operator") $("messageTo").value = u.name;
+  setIndividualMessageSelectValue(u);
   selectMessageDestination("private");
   setParticipantsOpen(false);
   setRecordStatus("");
@@ -473,20 +473,58 @@ function armRecadoFromCalls(u) {
   if (me?.role !== "operator" || u.role !== "collaborator") return;
   armRecado(u.name);
 }
+function contactList() {
+  // Lista ÚNICA de contatos: online + conhecidos offline, cada
+  // pessoa uma vez só (identidade papel+nome normalizado).
+  const onlineKeys = new Set([...users.values()].map(identityKeyOf));
+  const offlineContacts = (me?.role === "operator" ? knownContacts : [])
+    .filter((n) => n?.name && !onlineKeys.has(identityKeyOf({ name: n.name, role: "collaborator" })))
+    .map((n) => ({ id: "offline:" + n.name, name: n.name,
+      role: "collaborator", offline: true, groups: n.groups,
+      groupLabels: n.groupLabels }));
+  const seen = new Set();
+  return [...users.values(), ...offlineContacts].filter((u) => {
+    const key = identityKeyOf(u);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+function individualSelectValue(u) {
+  return u ? `${u.role}:${u.name}` : "";
+}
+function setIndividualMessageSelectValue(u) {
+  const select = $("messageToSelect");
+  if (select) select.value = individualSelectValue(u);
+}
+function renderIndividualMessageSelect(contacts = contactList()) {
+  const select = $("messageToSelect");
+  if (!select || !me) return;
+  const previous = select.value;
+  const people = contacts.filter((u) => canIndividualMessage(u));
+  select.innerHTML = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = people.length
+    ? "Escolher pessoa…" : "Ninguém disponível na sala";
+  select.appendChild(placeholder);
+  for (const u of people) {
+    const option = document.createElement("option");
+    option.value = individualSelectValue(u);
+    const state = u.offline ? "Fora" : isBusyUser(u) ? "Ocupado" : "Livre";
+    option.textContent = `${u.name}${u.role === "operator" ? " · Central" : ""} — ${state}`;
+    select.appendChild(option);
+  }
+  if ([...select.options].some((o) => o.value === previous))
+    select.value = previous;
+}
 function renderUsers() {
   updateSpeakerBanner();
   if (me) renderCallPanel();
   const ul = $("users");
   ul.innerHTML = "";
-  // Lista ÚNICA de contatos: online + conhecidos offline, cada
-  // pessoa uma vez só (identidade papel+nome normalizado).
-  const onlineKeys = new Set([...users.values()].map(identityKeyOf));
-  const offlineContacts = (me.role === "operator" ? knownContacts : [])
-    .filter((n) => n?.name && !onlineKeys.has(identityKeyOf({ name: n.name, role: "collaborator" })))
-    .map((n) => ({ id: "offline:" + n.name, name: n.name,
-      role: "collaborator", offline: true, groups: n.groups,
-      groupLabels: n.groupLabels }));
-  const contacts = [...users.values(), ...offlineContacts];
+  const contacts = contactList();
+  renderIndividualMessageSelect(contacts);
   for (const id of [...groupChecked])
     if (!users.has(id) || id === me.userId || currentCall) groupChecked.delete(id);
   for (const u of contacts) {
@@ -1731,7 +1769,7 @@ function messageScopeLabel(m) {
 function armRecado(name) {
   if (!me || !name) return;
   recadoTarget = { name };
-  $("messageTo").value = name;
+  setIndividualMessageSelectValue({ role: "collaborator", name });
   selectMessageDestination("private");
   setParticipantsOpen(false);
   updateRecadoUi();
@@ -2047,12 +2085,15 @@ function selectedMessageDestination() {
     return { scope: "general", to: null, groups,
       label: groupLabels(groups).join(" + ") };
   }
-  if (me?.role === "operator") {
-    const to = $("messageTo").value.trim();
-    return { scope: "private", to, label: to || "colaborador",
+  const selected = $("messageToSelect")?.value || "";
+  const separator = selected.indexOf(":");
+  const role = separator >= 0 ? selected.slice(0, separator) : "";
+  const name = separator >= 0 ? selected.slice(separator + 1) : "";
+  if (me?.role === "operator")
+    return { scope: "private", to: name, label: name || "colaborador",
       recado: !!recadoTarget };
-  }
-  return { scope: "private", to: "operator", label: "Central" };
+  return { scope: "private", to: "operator",
+    label: role === "operator" && name ? name : "Central" };
 }
 function selectMessageDestination(value) {
   const radio = document.querySelector(`input[name="messageDest"][value="${value}"]`);
@@ -2063,7 +2104,10 @@ function updateDestinationUi() {
   const dest = selectedMessageDestination();
   $("destPrivateLabel").textContent =
     me?.role === "operator" ? "Uma pessoa" : "Central";
-  $("messageTo").hidden = !(me?.role === "operator" && dest.scope === "private");
+  const showSelect = dest.scope === "private" && !recadoTarget;
+  $("messageToLabel").hidden = !showSelect;
+  $("messageToSelect").hidden = !showSelect;
+  if (showSelect) renderIndividualMessageSelect();
   if (messageMode() && me) updateMessageButton();
 }
 document.querySelectorAll('input[name="messageDest"]').forEach((r) =>
@@ -2076,11 +2120,19 @@ document.querySelectorAll('input[name="messageDest"]').forEach((r) =>
     updateDestinationUi();
     logInfo(`Destino da mensagem: ${destinationLabel()}.`);
   }));
-// Editar o nome com o recado armado muda o alvo do recado.
-$("messageTo").addEventListener("input", () => {
-  if (!recadoTarget) return;
-  recadoTarget = { name: $("messageTo").value.trim() };
-  updateRecadoUi();
+// SELECT de mensagem individual: escolher a pessoa arma o destino;
+// voltar para "Escolher pessoa" retorna ao geral.
+$("messageToSelect").addEventListener("change", () => {
+  const selected = $("messageToSelect").value;
+  if (!selected) {
+    selectMessageDestination("general");
+    return;
+  }
+  clearRecadoMode();
+  selectMessageDestination("private");
+  const dest = selectedMessageDestination();
+  setStatus(`Mensagem individual para ${dest.label}: toque em FALAR e grave.`);
+  logInfo(`Mensagem individual selecionada para ${dest.label}.`);
 });
 
 function setRecordStatus(text) {
@@ -2648,9 +2700,7 @@ async function refreshKnownNames() {
   if (me?.role !== "operator") return;
   const { names } = await get("/api/v1/known-names");
   knownContacts = names || [];
-  $("knownNames").innerHTML = knownContacts
-    .map((n) => `<option value="${n.name.replace(/"/g, "&quot;")}">`).join("");
-  renderUsers(); // offline entram na mesma lista única de contatos
+  renderUsers(); // offline entram na lista única e no SELECT
 }
 
 // ----- auditoria de transmissões (só central) -----

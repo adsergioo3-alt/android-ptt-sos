@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.10.0
+# API do Sentinela XP (v1) — servidor v1.11.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 

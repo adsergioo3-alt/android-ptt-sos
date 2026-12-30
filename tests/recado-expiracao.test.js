@@ -56,7 +56,7 @@ const auditEntries = () => fs.readFileSync(path.join(dataDir, "audit.jsonl"), "u
 test("config expõe recado/expiredSummary/autoplay (padrão 2h) e resumo vazio", async () => {
   delete process.env.VOICE_MESSAGE_AUTOPLAY_TTL_MS;
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.10.0");
+  assert.equal(config.version, "1.11.0");
   assert.equal(config.protocolVersion, 2);
   assert.equal(config.features.recadoAoEntrar, true);
   assert.equal(config.features.expiredSummary, true);
@@ -67,7 +67,8 @@ test("config expõe recado/expiredSummary/autoplay (padrão 2h) e resumo vazio",
     recadoAoEntrar: true, recadoAutoplay: true,
     liveMessageAutoplay: true, missedMessageAutoplay: false,
     autoplayMissedMessages: false, unreadSummary: true,
-    individualMessage: true, privateMessageFromCalls: true,
+    individualMessage: true, individualMessageSelect: true,
+    privateMessageFromCalls: true,
     individualMessageScope: "operator-collaborator",
     channelGroups: ["portaria", "tecnica"],
   });

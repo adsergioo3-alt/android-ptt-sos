@@ -415,6 +415,7 @@ function configSnapshot(clientProtocol = null) {
       // v1.9.0: mensagem individual central<->colaborador a partir
       // do contato (ligar só se necessário); recado continua à parte.
       individualMessage: true,
+      individualMessageSelect: true,
       privateMessageFromCalls: true,
       // v1.10.0: canais Portaria/Técnica com isolamento total.
       channelGroups: true,
@@ -529,6 +530,7 @@ function configSnapshot(clientProtocol = null) {
         autoplayMissedMessages: messageAutoplay.missedMessageAutoplay,
         unreadSummary: true,
         individualMessage: true,
+        individualMessageSelect: true,
         privateMessageFromCalls: true,
         individualMessageScope: "operator-collaborator",
         channelGroups: channelGroupsConfig().map((g) => g.id),

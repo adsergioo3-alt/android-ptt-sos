@@ -1,4 +1,4 @@
-# Sentinela XP 📻 — v1.10.0
+# Sentinela XP 📻 — v1.11.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela

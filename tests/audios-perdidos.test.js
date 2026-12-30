@@ -56,7 +56,7 @@ const leaveAll = async (users) => {
 
 test("config manda a regra: perdido não toca, ao vivo e recado tocam", async () => {
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.10.0");
+  assert.equal(config.version, "1.11.0");
   assert.equal(config.features.missedMessageAutoplay, false);
   assert.equal(config.features.liveMessageAutoplay, true);
   assert.equal(config.features.recadoAutoplay, true);

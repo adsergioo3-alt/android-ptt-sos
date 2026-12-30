@@ -14,7 +14,7 @@ const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
 const css = fs.readFileSync(path.join(root, "public", "style.css"), "utf8");
 
 test("painel de mensagens: destino, lista e cancelar gravação", () => {
-  for (const id of ["messagePanel", "messageList", "messageTo",
+  for (const id of ["messagePanel", "messageList", "messageToSelect",
     "destPrivateLabel", "cancelMessageBtn"])
     assert.match(html, new RegExp(`id="${id}"`), id);
   assert.match(html, /name="messageDest" value="general"/);
@@ -52,7 +52,7 @@ test("botão principal grava por toque alternado no modo message", () => {
 
 test("destino: geral, central ou colaborador; durationSec no envio", () => {
   assert.match(app, /return \{ scope: "general", to: null, groups,/);
-  assert.match(app, /return \{ scope: "private", to: "operator", label: "Central" \};/);
+  assert.match(app, /return \{ scope: "private", to: "operator",/);
   assert.match(app, /scope=general&groups=/);
   assert.match(app, /to=\$\{encodeURIComponent\(dest\.to\)\}&durationSec=/);
 });

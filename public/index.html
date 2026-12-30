@@ -142,8 +142,10 @@
           <label><input type="radio" name="messageDest" value="general" checked> Todos</label>
           <label><input type="radio" name="messageDest" value="private"> <span id="destPrivateLabel">Central</span></label>
         </div>
-        <input id="messageTo" type="text" placeholder="Nome da pessoa" maxlength="30" list="knownNames" hidden>
-        <datalist id="knownNames"></datalist>
+        <label id="messageToLabel" class="messageToLabel" for="messageToSelect" hidden>Mensagem individual para:</label>
+        <select id="messageToSelect" aria-label="Escolher pessoa para mensagem individual" hidden>
+          <option value="">Escolher pessoa…</option>
+        </select>
         <p id="messageRecordStatus" class="hint"></p>
         <ul id="messageList"></ul>
         <button id="auditBtn" type="button" hidden>Histórico de chamadas</button>

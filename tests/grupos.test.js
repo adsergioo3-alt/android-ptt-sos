@@ -227,7 +227,7 @@ async function wsAuth(user) {
 
 test("config define Portaria/Técnica com bipe diferente", async () => {
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.10.0");
+  assert.equal(config.version, "1.11.0");
   assert.deepEqual(config.groups.map((g) => g.id), ["portaria", "tecnica"]);
   assert.deepEqual(config.groups.map((g) => g.label), ["Portaria", "Técnica"]);
   assert.notEqual(config.groups[0].beep.hz, config.groups[1].beep.hz);

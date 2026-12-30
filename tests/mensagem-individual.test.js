@@ -55,7 +55,7 @@ const leaveAll = async (users) => {
 
 test("config anuncia mensagem individual a partir de Chamadas", async () => {
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.10.0");
+  assert.equal(config.version, "1.11.0");
   assert.equal(config.features.privateMessages, true);
   assert.equal(config.features.individualMessage, true);
   assert.equal(config.features.privateMessageFromCalls, true);
@@ -168,4 +168,28 @@ test("web e Android: Mensagem discreta no card, principal simples", () => {
   assert.match(main, /armarMensagemIndividual\(nome, papel\)/);
   assert.match(main, /Mensagem individual p\/ \$nome/);
   assert.match(main, /estado\.destino != "general" -> "FALAR"/);
+});
+
+test("seletor de mensagem individual pega pessoas da sala sem duplicar", () => {
+  const app = fs.readFileSync(
+    path.join(__dirname, "..", "public", "app.js"), "utf8");
+  const html = fs.readFileSync(
+    path.join(__dirname, "..", "public", "index.html"), "utf8");
+  assert.match(html, /<select id="messageToSelect"/);
+  assert.match(html, /Escolher pessoa/);
+  assert.doesNotMatch(html, /id="messageTo"/);
+  assert.match(app, /function contactList\(\)/);
+  assert.match(app, /function renderIndividualMessageSelect/);
+  assert.match(app, /contacts\.filter\(\(u\) => canIndividualMessage\(u\)\)/);
+  assert.match(app, /u\.offline \? "Fora" : isBusyUser\(u\) \? "Ocupado" : "Livre"/);
+  assert.match(app, /\$\("messageToSelect"\)\.addEventListener\("change"/);
+  assert.match(app, /renderIndividualMessageSelect\(contacts\)/);
+
+  const main = fs.readFileSync(path.join(__dirname, "..", "..",
+    "sentinela-xp-android", "app", "src", "main", "java", "br",
+    "com", "sentinela", "ptt", "MainActivity.kt"), "utf8");
+  assert.match(main, /seletorMensagemIndividual/);
+  assert.match(main, /Escolher pessoa/);
+  assert.match(main, /distinctBy/);
+  assert.match(main, /"Fora"|"Ocupado"|"Livre"/);
 });
