@@ -1,4 +1,4 @@
-// Cliente web Sentinela XP v1.6.0 (preparado localmente): tela
+// Cliente web Sentinela XP v1.7.0: sala simples e tela exclusiva de Chamadas;
 // única simples p/ painel estreito — estado em palavra simples
 // (Livre/Gravando/Chamando/Ocupado), FALAR retangular no topo, no
 // máximo 3 ações secundárias (Chamar grupo, Participantes e, p/ a
@@ -102,7 +102,8 @@ let speaker = null;       // quem transmite no canal geral
 let currentCall = null;   // chamada atual grupo/individual (resumo do servidor)
 let outgoingRing = null;  // privada tocando p/ outra pessoa {callId,name}
 let incomingRing = null;  // privada tocando p/ mim {callId,from,priority}
-let callSpeaker = null;   // quem transmite na chamada
+let callSpeaker = null;   // quem transmite na chamada (grupo)
+let fullDuplexMicDesired = false; // individual de 2: mic aberto
 let privateCall = null;   // alias legado: = currentCall quando individual legada
 let privateSpeaker = null;
 let config = {};
@@ -233,6 +234,12 @@ function callsEnabled() {
 }
 // Quase ao vivo: o servidor manda enabled/chunkMs/bufferMs no
 // /config (capabilities/clientGuidance/audio) e o cliente obedece.
+function isFullDuplexCall(call = currentCall) {
+  return !!call && call.type === "individual" &&
+    call.state !== "ringing" && call.participants?.length === 2 &&
+    (call.fullDuplex === true || call.audioMode === "full-duplex" ||
+      config.features?.privateCallFullDuplex === true);
+}
 function nearLiveServerConfig() {
   return config.capabilities?.nearLive || config.audio?.nearLive ||
     config.clientGuidance?.nearLive || config.nearLive || {};
@@ -284,6 +291,13 @@ function updateSpeakerBanner() {
     banner.textContent = "📞 Chamando";
     return;
   }
+  if (currentCall && isFullDuplexCall()) {
+    const other = currentCall.participants.find((u) => u.id !== me.userId);
+    banner.classList.add("active");
+    banner.classList.remove("mine");
+    banner.textContent = `📞 Em ligação com ${other?.name || "…"}`;
+    return;
+  }
   if (currentCall) {
     banner.classList.toggle("active", Boolean(callSpeaker) && callSpeaker !== me.userId);
     banner.classList.toggle("mine", callSpeaker === me.userId);
@@ -331,6 +345,8 @@ function renderUsers() {
     .filter((n) => n?.name && !onlineKeys.has(identityKeyOf({ name: n.name, role: "collaborator" })))
     .map((n) => ({ id: "offline:" + n.name, name: n.name, role: "collaborator", offline: true }));
   const contacts = [...users.values(), ...offlineContacts];
+  for (const id of [...groupChecked])
+    if (!users.has(id) || id === me.userId || currentCall) groupChecked.delete(id);
   for (const u of contacts) {
     const li = document.createElement("li");
     const inMyCall = currentCall?.participants.some((x) => x.id === u.id);
@@ -339,6 +355,22 @@ function renderUsers() {
       (u.id === speaker && !busy);
     if (speaking) li.className = "speaking";
     else if (busy && !inMyCall) li.className = "busy";
+    // Seleção discreta p/ grupo: caixinha pequena no card.
+    if (!u.offline && u.id !== me.userId && !currentCall &&
+        !outgoingRing && !incomingRing) {
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "groupCheck";
+      check.checked = groupChecked.has(u.id);
+      check.title = "Selecionar " + u.name + " para grupo";
+      check.setAttribute("aria-label", check.title);
+      check.onchange = () => {
+        if (check.checked) groupChecked.add(u.id);
+        else groupChecked.delete(u.id);
+        updateGroupCallBar();
+      };
+      li.appendChild(check);
+    }
     li.appendChild(avatarEl(u));
     const main = document.createElement("span");
     main.className = "userMain";
@@ -357,52 +389,44 @@ function renderUsers() {
     li.appendChild(main);
     const actions = document.createElement("span");
     actions.className = "userActions";
-    // Chamada individual (Privado): qualquer par. Ocupado continua
-    // chamável: colaborador recebe ocupado+recado; central escolhe
-    // entrar/puxar/recado. Central em chamada também pode interromper.
-    if (!u.offline && callsEnabled() && u.id !== me.userId && !outgoingRing && !incomingRing &&
-        (!currentCall || (me.role === "operator" && busy))) {
+    // Card pequeno, só Ligar. Mensagem/recado não moram no card:
+    // mensagem fica na sala e recado é oferecido no fluxo
+    // (ocupado/recusa/sem resposta).
+    if (u.id !== me.userId && !inMyCall) {
       const btn = document.createElement("button");
-      btn.className = "callBtn" + (busy && !inMyCall ? " busyCall" : "");
+      btn.className = "callBtn" + (busy ? " busyCall" : "");
       btn.textContent = "Ligar";
-      btn.title = busy && !inMyCall
-        ? u.name + " está ocupado(a)"
-        : "Chamada individual com " + u.name;
+      btn.disabled = !!u.offline || !callsEnabled() ||
+        !!outgoingRing || !!incomingRing ||
+        (!!currentCall && !(me.role === "operator" && busy));
+      btn.title = u.offline
+        ? u.name + " está fora da sala"
+        : busy
+          ? u.name + " está ocupado(a)"
+          : "Chamada individual com " + u.name;
       btn.onclick = () => startIndividualCall(u.id);
       actions.appendChild(btn);
-    }
-    // Central: mensagem de voz gravada para qualquer colaborador.
-    if (me.role === "operator" && u.role === "collaborator" && !currentCall) {
-      const voiceBtn = document.createElement("button");
-      voiceBtn.className = "voiceBtn";
-      voiceBtn.textContent = "Mensagem";
-      voiceBtn.title = "Mensagem de voz para " + u.name;
-      voiceBtn.onclick = () => {
-        clearRecadoMode();
-        $("messageTo").value = u.name;
-        selectMessageDestination("private");
-        toggleRecording();
-      };
-      actions.appendChild(voiceBtn);
-    }
-    // Recado: central p/ colaborador (ao entrar) e qualquer um p/
-    // pessoa ocupada (represado até sair da chamada).
-    if (!currentCall && u.id !== me.userId &&
-        ((me.role === "operator" && u.role === "collaborator") || busy)) {
-      const recadoBtn = document.createElement("button");
-      recadoBtn.className = "recadoBtn";
-      recadoBtn.textContent = "Recado";
-      recadoBtn.title = busy
-        ? "Deixar recado p/ " + u.name + " (toca ao sair da chamada)"
-        : "Deixar recado que toca quando " + u.name + " entrar";
-      recadoBtn.onclick = () => armRecado(u.name);
-      actions.appendChild(recadoBtn);
     }
     if (actions.children.length) li.appendChild(actions);
     ul.appendChild(li);
   }
   if (!ul.children.length)
     ul.innerHTML = "<li>Ninguém na sala ainda.</li>";
+  updateGroupCallBar();
+}
+function updateGroupCallBar() {
+  const btn = $("groupCallBtn");
+  const hint = $("groupSelectHint");
+  if (!btn || !hint) return;
+  const count = groupChecked.size;
+  btn.disabled = !me || !callsEnabled() || !!currentCall ||
+    !!outgoingRing || !!incomingRing || count === 0;
+  btn.textContent = count ? `Chamar grupo (${count})` : "Chamar grupo";
+  hint.textContent = currentCall
+    ? "Você já está numa chamada."
+    : count
+      ? groupSelectHintText(groupChecked)
+      : "Marque para chamar em grupo.";
 }
 
 function ensureAudioCtx() {
@@ -460,6 +484,7 @@ function connectAudio(force = false) {
       rejoinAttempts = 0;
       logInfo("Áudio WS pronto (PCM 16 kHz pelo servidor, sem TURN)." +
         (msg.recordingEnabled ? " ⚠️ Gravação de transmissões LIGADA no servidor." : ""));
+      if (isFullDuplexCall()) syncFullDuplexMic();
     } else if (msg.type === "error") {
       logWarn(`Áudio WS: servidor respondeu erro (${msg.code || "erro"}).`);
       if (msg.code === "unauthorized" || msg.code === "auth_timeout")
@@ -491,7 +516,7 @@ function connectAudio(force = false) {
     if (nearLiveTx) failNearLiveTx("conexão de áudio caiu");
     abandonNearLiveRx("conexão de áudio caiu");
     if (!me) return;
-    if (pttOn || transmitting) {
+    if ((pttOn || transmitting) && !isFullDuplexCall()) {
       logWarn("PTT: conexão de áudio caiu; encerrando transmissão e liberando o microfone.");
       stopTalk("conexão de áudio caiu");
     }
@@ -921,6 +946,33 @@ async function setMic(on) {
   return false;
 }
 
+// Individual de 2 pessoas = telefonema: microfone abre sozinho
+// (echoCancellation/noiseSuppression/autoGainControl no
+// requestMicStream) e fecha ao encerrar. Grupo continua PTT.
+async function syncFullDuplexMic() {
+  if (me && isFullDuplexCall()) {
+    fullDuplexMicDesired = true;
+    if (handsFreeOn) stopHandsFree("ligação individual");
+    connectAudio(true);
+    pttOn = true;
+    clearPttMaxTimer();
+    updateCallTalkUi(true);
+    const ok = await setMic(true);
+    if (!ok && fullDuplexMicDesired && isFullDuplexCall()) {
+      pttOn = false;
+      setStatus("Microfone indisponível — você continua ouvindo a ligação.");
+      updateCallTalkUi(false);
+    }
+    return;
+  }
+  if (fullDuplexMicDesired) {
+    fullDuplexMicDesired = false;
+    pttOn = false;
+    clearPttMaxTimer();
+    await setMic(false);
+  }
+}
+
 // Bipe curto de alerta (colaborador ouve sem tocar em nada).
 function beep(freqs = [880, 1320]) {
   try {
@@ -1010,6 +1062,7 @@ function clearRingState() {
   updateRingUi();
 }
 function showOutgoingRing(payload) {
+  setParticipantsOpen(false);
   const name = payload.recipient?.name || payload.to?.name ||
     payload.call?.recipient?.name || "…";
   outgoingRing = { callId: payload.sessionId || payload.call?.id, name };
@@ -1046,13 +1099,13 @@ function handleRingTerminal(ev) {
   if (messageMode() && !currentCall) disconnectAudio();
   if (ev.type === "call-rejected" && wasOutgoing) {
     logInfo(`${name} recusou a chamada.`);
-    showCallNotice(`${name} recusou a chamada.`, [
+    showCallNotice(`${name} recusou a chamada. Aviso registrado nas mensagens.`, [
       { label: "Deixar recado", fn: () => armRecado(name) },
       { label: "Fechar", secondary: true, fn: () => {} },
     ]);
   } else if (ev.type === "call-timeout" && wasOutgoing) {
     logInfo(`${name} não atendeu a chamada.`);
-    showCallNotice(`${name} não atendeu.`, [
+    showCallNotice(`${name} não atendeu. Aviso registrado nas mensagens.`, [
       { label: "Deixar recado", fn: () => armRecado(name) },
       { label: "Fechar", secondary: true, fn: () => {} },
     ]);
@@ -1114,7 +1167,6 @@ function syncLegacyPrivateAlias() {
   privateSpeaker = privateCall ? callSpeaker : null;
 }
 
-let groupSelectOpen = false;
 const groupChecked = new Set();  // ids marcados na seleção do grupo
 const manageChecked = new Set(); // ids marcados p/ adicionar ao grupo
 
@@ -1162,24 +1214,19 @@ function groupSelectHintText(checkedSet) {
 
 function renderCallPanel() {
   const panel = $("callPanel");
-  const groupBtn = $("groupCallBtn");
-  groupBtn.disabled = !me || !callsEnabled() || !!currentCall ||
-    !!outgoingRing || !!incomingRing;
-  panel.hidden = !me || !callsEnabled() || (!currentCall && !groupSelectOpen);
-  $("groupSelectBox").hidden = !groupSelectOpen || !!currentCall;
-  if (groupSelectOpen && !currentCall) {
-    const candidates = [...users.values()].filter((u) => u.id !== me.userId);
-    renderSelectList($("groupSelectList"), candidates, groupChecked,
-      () => { $("groupSelectHint").textContent = groupSelectHintText(groupChecked); });
-    $("groupSelectHint").textContent = groupSelectHintText(groupChecked);
-  }
+  panel.hidden = !me || !callsEnabled() || !currentCall;
   $("callBox").hidden = !currentCall;
+  updateGroupCallBar();
   if (!currentCall) return;
   const group = currentCall.type === "group";
   const others = currentCall.participants.filter((u) => u.id !== me.userId);
   $("callText").textContent = group
-    ? `Chamada em grupo · ${currentCall.participants.length} pessoas`
-    : `Chamada com ${others[0]?.name || "…"}`;
+    ? `Chamada em grupo · ${currentCall.participants.length} pessoas · toque em FALAR`
+    : isFullDuplexCall()
+      ? `Ligação com ${others[0]?.name || "…"} · microfone aberto`
+      : `Chamada com ${others[0]?.name || "…"}`;
+  // Mãos livres/VOX só faz sentido no grupo (um por vez).
+  $("handsFreeBtn").hidden = !group;
   const canManage = canManageCurrentCall();
   const ul = $("callParticipants");
   ul.innerHTML = "";
@@ -1191,7 +1238,9 @@ function renderCallPanel() {
     left.textContent = u.id === me.userId ? u.name + " (você)" : u.name;
     const state = document.createElement("span");
     state.className = "stateText";
-    state.textContent = u.id === callSpeaker ? "Falando"
+    state.textContent = isFullDuplexCall()
+      ? (u.audioReady ? "Na ligação" : "Conectando…")
+      : u.id === callSpeaker ? "Falando"
       : u.audioReady ? "Ouvindo" : "Conectando…";
     li.append(left, state);
     if (canManage && u.id !== me.userId) {
@@ -1257,6 +1306,19 @@ function hideCallNotice() { $("callNoticeBox").hidden = true; }
 
 function updateCallTalkUi(on, pending = false) {
   const btn = $("pttBtn");
+  if (isFullDuplexCall()) {
+    btn.disabled = false;
+    btn.classList.add("transmitting");
+    btn.classList.remove("recording", "pending");
+    btn.setAttribute("aria-pressed", "true");
+    btn.setAttribute("aria-label",
+      "Em ligação. Microfone aberto, fale normalmente");
+    $("pttLabel").textContent = "EM LIGAÇÃO";
+    $("pttSub").textContent = "microfone aberto · fale normalmente";
+    document.body.classList.add("transmitting");
+    updateSpeakerBanner();
+    return;
+  }
   btn.classList.toggle("transmitting", on);
   btn.classList.remove("recording");
   btn.classList.toggle("pending", pending);
@@ -1275,20 +1337,22 @@ function showCall(call, { incoming = false } = {}) {
   if (outgoingRing || incomingRing) clearRingState();
   const isNew = !currentCall || currentCall.id !== call.id;
   currentCall = call;
-  callSpeaker = call.speaker || null;
+  callSpeaker = isFullDuplexCall() ? null : call.speaker || null;
+  setParticipantsOpen(false);
   syncLegacyPrivateAlias();
-  groupSelectOpen = false;
   if (isNew) {
     if (nearLiveTx) cancelNearLiveRecording("chamada iniciada");
     abandonNearLiveRx("chamada iniciada");
     if (recorder?.state === "recording") cancelRecording();
-    resetPttToggle("chamada iniciada"); // mic mudo por padrão
+    if (!isFullDuplexCall()) resetPttToggle("chamada iniciada");
     const names = call.participants.map((u) => u.name).join(", ");
     logInfo(`Chamada ${call.type === "group" ? "em grupo" : "individual"} ` +
       `${incoming ? "recebida" : "iniciada"} por ${call.startedBy.name}; ` +
       `participantes: ${names}. Entrando ouvindo automaticamente.`);
     document.body.classList.add("in-private");
-    setStatus("Você está na chamada. Toque em FALAR para falar.");
+    setStatus(isFullDuplexCall()
+      ? "Em ligação — microfone aberto, fale normalmente."
+      : "Você está na chamada. Toque em FALAR para falar.");
     if (announcedCallId !== call.id) {
       announcedCallId = call.id;
       if (incoming) beep();
@@ -1300,6 +1364,7 @@ function showCall(call, { incoming = false } = {}) {
   connectAudio(); // abre o canal e confirma prontidão (audioReady)
   renderCallPanel();
   renderUsers();
+  syncFullDuplexMic();
 }
 
 function hideCall(reason) {
@@ -1310,6 +1375,7 @@ function hideCall(reason) {
       : messageMode() ? "Voltou ao modo mensagem." : "Voltou ao canal geral."));
   currentCall = null;
   callSpeaker = null;
+  syncFullDuplexMic();
   announcedCallId = null;
   manageChecked.clear();
   syncLegacyPrivateAlias();
@@ -1334,19 +1400,10 @@ function hideCall(reason) {
   if (!interrupted) { stopHandsFree("chamada encerrada"); playVoiceQueue(); }
 }
 
-// Botão Grupo abre a seleção (todos marcados por padrão).
-function startGroupCall() {
-  if (!me || currentCall) return;
-  groupChecked.clear();
-  for (const u of users.values())
-    if (u.id !== me.userId) groupChecked.add(u.id);
-  groupSelectOpen = true;
-  hideCallNotice();
-  renderCallPanel();
-  $("groupSelectBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
-  logInfo("Chamada em grupo: seleção de participantes aberta (todos marcados).");
-}
-async function confirmGroupCall() {
+// Grupo: seleção discreta nos cards da tela de Chamadas; o botão
+// chama só os marcados (você entra sempre).
+async function startGroupCall() {
+  if (!me || currentCall || !groupChecked.size) return;
   const participantIds = [...groupChecked];
   logInfo(`Chamada em grupo: chamando ${participantIds.length} selecionado(s)…`);
   connectAudioSoon();
@@ -1356,9 +1413,10 @@ async function confirmGroupCall() {
     if (messageMode() && !currentCall) disconnectAudio();
     return alert(r.error.message);
   }
-  groupSelectOpen = false;
+  groupChecked.clear();
+  setParticipantsOpen(false);
   if (!currentCall || currentCall.id !== r.call.id) showCall(r.call);
-  else { currentCall = r.call; renderCallPanel(); }
+  else { currentCall = r.call; renderCallPanel(); renderUsers(); }
   if (r.busyParticipants?.length)
     showCallNotice(
       `Não entrou no grupo (ocupado): ` +
@@ -1449,12 +1507,6 @@ function connectAudioSoon() {
 }
 
 $("groupCallBtn").onclick = startGroupCall;
-$("groupConfirmBtn").onclick = confirmGroupCall;
-$("groupCancelBtn").onclick = () => {
-  groupSelectOpen = false;
-  if (messageMode() && !currentCall) disconnectAudio();
-  renderCallPanel();
-};
 $("manageAddBtn").onclick = addSelectedParticipants;
 $("callLeaveBtn").onclick = async () => {
   if (!currentCall) return;
@@ -1538,6 +1590,7 @@ function showExpiredSummary(summary) {
 }
 function enqueueVoiceMessages(messages) {
   for (const m of messages || []) {
+    if (m.kind === "missed-call" || m.system) continue; // aviso de texto
     if (voiceSeen.has(m.id)) continue;
     voiceSeen.add(m.id);
     // Já ouviu os pedaços do quase ao vivo: não toca a mensagem
@@ -1658,6 +1711,7 @@ async function refreshMessageList() {
   for (const m of messages || []) {
     const li = document.createElement("li");
     const isRecado = m.recado || m.kind === "recado";
+    const isMissed = m.kind === "missed-call";
     const isExpired = m.myStatus === "expirada" || m.expiredForMe ||
       m.status === "expired";
     const isNew = m.direction === "received" && !m.playedByMe &&
@@ -1672,7 +1726,8 @@ async function refreshMessageList() {
       : m.recipientRole === "operator" ? "Para a central"
       : `Para ${m.recipient || "?"}`;
     const heard = (m.receipts || []).filter((r) => r.playedAt).map((r) => r.name);
-    const status = m.status === "cancelled" || m.myStatus === "cancelada"
+    const status = isMissed ? "Não atendeu"
+      : m.status === "cancelled" || m.myStatus === "cancelada"
       ? "Cancelada"
       : isNew ? "Nova"
       : heard.length ? `Ouvida por ${heard.join(", ")}`
@@ -1686,7 +1741,9 @@ async function refreshMessageList() {
     top.className = "msgTop";
     const name = document.createElement("span");
     name.className = "msgName";
-    name.textContent = isRecado && m.direction === "received"
+    name.textContent = isMissed
+      ? (m.text || `Chamada não atendida de ${m.sender?.name || "?"}`)
+      : isRecado && m.direction === "received"
       ? `Recado de ${m.sender?.name || "?"}`
       : (m.sender?.name || "?") + (m.mine ? " (você)" : "");
     const time = document.createElement("span");
@@ -1695,9 +1752,11 @@ async function refreshMessageList() {
     top.append(name, time);
     const meta = document.createElement("span");
     meta.className = "msgMeta";
-    meta.textContent = `${dest}` +
-      (m.durationSec ? ` · ${Math.round(m.durationSec)}s` : "") +
-      ` · ${status}`;
+    meta.textContent = isMissed
+      ? `${dest} · ${status}`
+      : `${dest}` +
+        (m.durationSec ? ` · ${Math.round(m.durationSec)}s` : "") +
+        ` · ${status}`;
     main.append(top, document.createElement("br"), meta);
     li.appendChild(main);
     const btns = document.createElement("span");
@@ -1712,7 +1771,7 @@ async function refreshMessageList() {
       li.title = "Toque para ouvir de novo";
       li.onclick = () => replayMessage(m);
     }
-    if ((m.mine || me.role === "operator") && !heard.length &&
+    if (!isMissed && (m.mine || me.role === "operator") && !heard.length &&
         m.status !== "cancelled" && m.status !== "expired") {
       const cancel = document.createElement("button");
       cancel.textContent = "Cancelar";
@@ -2430,17 +2489,23 @@ function showVersion(v) {
   $("versionFooter").textContent = `Sentinela ${label}`;
   document.title = `Sentinela ${label} — Sala Geral`;
 }
-// Uma tela só: mensagens sempre visíveis; Participantes abre e
-// fecha embaixo (ligar, mensagem, recado, mãos livres e, p/ a
-// central, recado p/ quem está fora e histórico moram lá dentro).
+// CHAMADAS abre tela exclusiva (só voltar, grupo e cards com
+// Ligar); voltar retorna à sala com FALAR GERAL e mensagens.
 let callsOpen = false;
 function setParticipantsOpen(open) {
   callsOpen = open === undefined ? callsOpen : !!open;
   $("participantsPanel").hidden = !callsOpen;
+  document.body.classList.toggle("callsOpen", callsOpen);
   $("callsBtn").setAttribute("aria-expanded", String(callsOpen));
-  if (callsOpen) { renderUsers(); refreshKnownNames(); }
+  if (callsOpen) {
+    hideCallNotice();
+    renderUsers();
+    refreshKnownNames();
+    $("callsBackBtn").focus();
+  }
 }
-$("callsBtn").onclick = () => setParticipantsOpen(!callsOpen);
+$("callsBtn").onclick = () => setParticipantsOpen(true);
+$("callsBackBtn").onclick = () => setParticipantsOpen(false);
 // A tela segue o servidor sem mostrar modo técnico: o FALAR grava
 // mensagem (message/hybrid ou destino privado) ou fala ao vivo
 // (live p/ todos); dentro de chamada, sempre fala na chamada.
@@ -2555,17 +2620,20 @@ function connectEvents() {
             ? `; sem áudio pronto: ${notReady.map((u) => u.name).join(", ")}`
             : "; todos com áudio pronto") + ".");
         currentCall = ev.call;
-        callSpeaker = ev.call.speaker || null;
+        callSpeaker = isFullDuplexCall() ? null : ev.call.speaker || null;
         syncLegacyPrivateAlias();
         renderCallPanel();
         renderUsers();
+        syncFullDuplexMic();
       } else if (!currentCall && ev.call.state !== "ringing" &&
           ev.call.participants.some((u) => u.id === me.userId)) {
         showCall(ev.call, { incoming: true });
       }
     }
     if (ev.type === "call-floor") {
-      if (currentCall?.id === ev.callId) {
+      if (isFullDuplexCall()) {
+        // Sem floor exclusivo na ligação individual.
+      } else if (currentCall?.id === ev.callId) {
         callSpeaker = ev.speaker;
         if (ev.call) currentCall = ev.call;
         syncLegacyPrivateAlias();
@@ -2602,6 +2670,10 @@ function connectEvents() {
       setStatus("Chamada entregue. Toque em FALAR para falar.");
     }
     // Mensagem de voz (geral/privado): toca sozinha, sem interação.
+    if (ev.type === "missed-call-notice") {
+      logInfo(`Aviso de não atendimento registrado: ${ev.text || ""}`);
+      refreshMessageList();
+    }
     if (ev.type === "voice-message-pending") {
       enqueueVoiceMessages([ev.message]);
       refreshMessageList();
@@ -2630,9 +2702,10 @@ function connectEvents() {
         showCall(ev.call, { incoming: ev.call.startedBy.id !== me.userId });
       else if (ev.call && currentCall?.id === ev.call.id) {
         currentCall = ev.call; // resumo fresco após reconexão
-        callSpeaker = ev.call.speaker || null;
+        callSpeaker = isFullDuplexCall() ? null : ev.call.speaker || null;
         syncLegacyPrivateAlias();
         renderCallPanel();
+        syncFullDuplexMic();
       } else if (!ev.call && currentCall)
         hideCall("ended");
       else if (!ev.call && (outgoingRing || incomingRing))
@@ -2781,6 +2854,10 @@ function updateHandsFreeUi() {
 }
 async function startHandsFree() {
   if (!me || handsFreeOn) return;
+  if (isFullDuplexCall()) {
+    setStatus("Em ligação — microfone já aberto, fale normalmente.");
+    return;
+  }
   if (!currentCall && !liveEnabled()) {
     showCallNotice("Mãos livres funciona dentro de uma chamada. " +
       "Entre numa chamada e ligue de novo.");
@@ -2803,6 +2880,7 @@ async function startHandsFree() {
   const data = new Float32Array(voxAnalyser.fftSize);
   voxTimer = setInterval(() => {
     if (!handsFreeOn || !voxAnalyser) return;
+    if (isFullDuplexCall()) return stopHandsFree("ligação individual");
     if (!currentCall && !liveEnabled()) return stopHandsFree("saiu da chamada");
     voxAnalyser.getFloatTimeDomainData(data);
     let sum = 0;
@@ -2988,6 +3066,11 @@ async function stopTalk(reason = "toque seguinte") {
 function toggleTalk(source = "toque") {
   if (!me || $("pttBtn").disabled) return;
   if (outgoingRing || incomingRing) return; // aceite/recuse/cancele primeiro
+  if (isFullDuplexCall()) {
+    setStatus("Em ligação — microfone aberto, fale normalmente.");
+    syncFullDuplexMic();
+    return;
+  }
   // Um botão só: na chamada fala na chamada; fora dela, grava
   // mensagem quando o destino é uma pessoa/recado ou no modo
   // mensagem; para todos no modo ao vivo, fala ao vivo.
@@ -3029,7 +3112,7 @@ addEventListener("pagehide", () => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "hidden") return;
-  if (pttOn || transmitting || micStream) {
+  if ((pttOn || transmitting || micStream) && !isFullDuplexCall()) {
     logInfo("Página oculta: desligando transmissão, liberando microfone e floor.");
     stopTalk("página oculta");
   }

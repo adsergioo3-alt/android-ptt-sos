@@ -157,11 +157,15 @@ async function connectAuthed(user, capabilities = { nearLive: true, privateCallR
 
 test("config: privateCallRing aditivo no protocolo 2, timeout configurável", async () => {
   const { json } = await call("/config");
-  assert.equal(json.version, "1.6.1");
+  assert.equal(json.version, "1.7.0");
   assert.equal(json.protocolVersion, 2);
   assert.deepEqual(json.privateCallRing, { enabled: true, timeoutMs: 700 });
   assert.deepEqual(json.capabilities.privateCallRing, json.privateCallRing);
   assert.equal(json.features.privateCallRing, true);
+  assert.equal(json.features.privateCallFullDuplex, true);
+  assert.equal(json.features.missedCallNotice, true);
+  assert.equal(json.clientGuidance.calls.individualAudioMode, "full-duplex");
+  assert.equal(json.clientGuidance.calls.groupAudioMode, "push-to-talk");
   assert.equal(json.clientGuidance.privateCallRing.enabled, true);
   assert.equal(json.clientGuidance.calls.privateCallRing, true);
   assert.equal(json.features.nearLive, true); // quase ao vivo preservado
@@ -227,6 +231,9 @@ test("ringing: toca, sem áudio/floor, aceite libera só p/ o par, auditoria", a
     { method: "POST", token: b.token });
   assert.equal(accepted.status, 200);
   assert.equal(accepted.json.state, "active");
+  assert.equal(accepted.json.call.fullDuplex, true);
+  assert.equal(accepted.json.call.audioMode, "full-duplex");
+  assert.equal(accepted.json.call.requiresPtt, false);
   const evA2 = await events(a);
   assert.ok(evA2.some((e) => e.type === "call-accepted"));
   assert.ok(evA2.some((e) => e.type === "call-started"));
@@ -284,6 +291,24 @@ test("recusa: quem chamou recebe estado claro e consegue deixar recado", async (
   const evC = await events(c);
   assert.ok(!evC.some((e) => e.type.startsWith("call-")));
 
+  // Aviso automático persistente p/ quem chamou + cópia p/ central.
+  assert.equal(ev.missedCallNotice.kind, "missed-call");
+  assert.equal(ev.missedCallNotice.audioAvailable, false);
+  assert.equal(ev.missedCallNotice.autoplayEligible, false);
+  assert.match(ev.missedCallNoticeText, /não pôde atender sua chamada/);
+  const noticesA = await call("/messages?mine=1&limit=20", { token: a.token });
+  assert.ok(noticesA.json.messages.some((m) =>
+    m.id === ev.missedCallNotice.id && m.kind === "missed-call" &&
+    m.text.includes("não pôde atender")));
+  const pendingA = await call("/messages/pending", { token: a.token });
+  assert.ok(!pendingA.json.messages.some((m) => m.id === ev.missedCallNotice.id));
+  const opNotice = await join("Central Aviso Recusa", { operator: true });
+  const noticesOp = await call("/messages?limit=30", { token: opNotice.token });
+  assert.ok(noticesOp.json.messages.some((m) =>
+    m.kind === "missed-call" && m.recipientRole === "operator" &&
+    m.text.includes("Ana Recusa")));
+  await leaveAll([opNotice]);
+
   // Recado pelo caminho existente, na janela pós-recusa.
   const recado = await sendRecado(a.token, "Bia Recusa");
   assert.equal(recado.status, 201);
@@ -310,6 +335,12 @@ test("timeout: sem resposta vira call-timeout e oferece recado", async () => {
   const ev = evA.find((e) => e.type === "call-timeout");
   assert.ok(ev, "call-timeout p/ quem chamou");
   assert.equal(ev.canLeaveRecado, true);
+  assert.equal(ev.missedCallNotice.kind, "missed-call");
+  assert.match(ev.missedCallNoticeText, /não atendeu sua chamada/);
+  const noticesTimeout = await call("/messages?mine=1&limit=20",
+    { token: a.token });
+  assert.ok(noticesTimeout.json.messages.some((m) =>
+    m.id === ev.missedCallNotice.id && m.kind === "missed-call"));
   const evB = await events(b);
   assert.ok(evB.some((e) => e.type === "call-timeout"));
   assert.equal((await call("/calls/current", { token: a.token })).json.call, null);
@@ -426,6 +457,9 @@ test("central: toca com prioridade; interrupção explícita continua direta", a
     { method: "POST", token: op.token, body: { toId: b.user.id } });
   assert.equal(joined.json.call.state, "active");
   assert.equal(joined.json.call.participants.length, 3);
+  assert.equal(joined.json.call.fullDuplex, false);
+  assert.equal(joined.json.call.audioMode, "push-to-talk");
+  assert.equal(joined.json.call.requiresPtt, true);
   const evA = await events(a);
   assert.ok(evA.some((e) => e.type === "call-interrupted"));
   await call(`/calls/${joined.json.call.id}/end`, { method: "POST", token: op.token });

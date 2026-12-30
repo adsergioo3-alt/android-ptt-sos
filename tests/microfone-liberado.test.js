@@ -32,8 +32,8 @@ test("falha de microfone vira aviso não bloqueante, sem alert", () => {
 });
 
 test("mic real só é capturado depois do floor concedido", () => {
-  const granted = app.indexOf("if (r.granted)");
-  const capture = app.indexOf("await setMic(true)");
+  const granted = app.indexOf("PTT: floor concedido");
+  const capture = app.lastIndexOf("await setMic(true)");
   assert.ok(granted > -1 && capture > granted,
     "setMic(true) precisa vir depois do floor concedido");
   // Floor negado: nenhum caminho de captura no ramo else.

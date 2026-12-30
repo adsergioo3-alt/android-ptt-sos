@@ -37,10 +37,8 @@
       </details>
     </section>
 
-    <!-- SALA: uma tela só.
-         Estado em palavra simples -> FALAR grande -> até 3 ações ->
-         mensagens. Participantes (ligar, mensagem, recado, mãos
-         livres, histórico da central) abre pelo botão Participantes. -->
+    <!-- SALA: estado simples -> FALAR GERAL grande -> CHAMADAS ->
+         mensagens. CHAMADAS abre uma tela exclusiva de chamadas. -->
     <section id="radioBox" hidden>
       <header class="roomHeader">
         <div class="roomTitle">
@@ -87,15 +85,6 @@
       </div>
 
       <section id="callPanel" hidden>
-        <div id="groupSelectBox" hidden>
-          <h2>Quem entra no grupo?</h2>
-          <ul id="groupSelectList" class="selectList"></ul>
-          <p class="hint" id="groupSelectHint"></p>
-          <div class="row">
-            <button id="groupConfirmBtn" type="button">Chamar grupo</button>
-            <button id="groupCancelBtn" type="button">Cancelar</button>
-          </div>
-        </div>
         <div id="callBox" hidden>
           <p id="callText"></p>
           <ul id="callParticipants"></ul>
@@ -105,6 +94,9 @@
             <p class="hint" id="manageHint"></p>
             <button id="manageAddBtn" type="button">Adicionar</button>
           </div>
+          <button id="handsFreeBtn" type="button" aria-pressed="false" hidden>
+            <span>Mãos livres</span>
+          </button>
           <div class="row callActions">
             <button id="callLeaveBtn" type="button" hidden>Sair da chamada</button>
             <button id="callEndBtn" type="button" hidden>Encerrar chamada</button>
@@ -122,15 +114,19 @@
         <button id="recadoModeCancelBtn" type="button">Cancelar</button>
       </div>
 
-      <section id="participantsPanel" hidden>
-        <h2>Chamadas</h2>
-        <button id="groupCallBtn" type="button">Chamar grupo (selecionar participantes)</button>
+      <!-- Tela EXCLUSIVA de chamadas: só voltar, grupo e cards
+           pequenos com Ligar. Sem mensagens nem outros blocos. -->
+      <section id="participantsPanel" class="callsScreen" hidden
+          aria-label="Chamadas">
+        <div class="callsHeader">
+          <button id="callsBackBtn" type="button">← Voltar</button>
+          <h2>Chamadas</h2>
+        </div>
+        <div class="callsGroupBar">
+          <p class="hint" id="groupSelectHint">Marque para chamar em grupo.</p>
+          <button id="groupCallBtn" type="button" disabled>Chamar grupo</button>
+        </div>
         <ul id="users"></ul>
-        <button id="handsFreeBtn" type="button" aria-pressed="false">
-          <span>Mãos livres</span>
-        </button>
-        <p class="hint">Mãos livres: dentro de uma chamada, fale sem tocar no botão.</p>
-        <button id="auditBtn" type="button" hidden>Histórico de chamadas</button>
       </section>
       <section id="messagePanel">
         <h2>Mensagens</h2>
@@ -143,6 +139,7 @@
         <datalist id="knownNames"></datalist>
         <p id="messageRecordStatus" class="hint"></p>
         <ul id="messageList"></ul>
+        <button id="auditBtn" type="button" hidden>Histórico de chamadas</button>
       </section>
 
     </section>
@@ -180,7 +177,7 @@
     </div>
   </div>
 
-  <!-- Histórico (só central, dentro de Participantes) -->
+  <!-- Histórico (só central) -->
   <div id="auditOverlay" hidden>
     <div id="auditModal" role="dialog" aria-modal="true" aria-labelledby="auditTitle">
       <div class="logsHead">

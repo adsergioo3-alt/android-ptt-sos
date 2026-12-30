@@ -140,14 +140,16 @@ test("chamada privada: central chama, só o alvo recebe, floor liberado", async 
   const evOp = await poll(op, op.cursor);
   assert.ok(evOp.json.events.some((e) => e.type === "private-call-delivered" && e.call.id === callId));
 
-  // PTT no privado: alvo responde; central tem prioridade e toma o floor;
-  // alvo é negado enquanto a central fala; depois volta a responder.
+  // Individual de 2 pessoas é ligação full-duplex: os dois têm o
+  // microfone aberto ao mesmo tempo, sem floor exclusivo/PTT.
   const reply = await call("/ptt/start", { method: "POST", token: eli.token });
   assert.deepEqual([reply.json.granted, reply.json.scope], [true, "private"]);
   const preempt = await call(`/calls/${callId}/ptt/start`, { method: "POST", token: op.token });
   assert.equal(preempt.json.granted, true);
-  const denied = await call("/ptt/start", { method: "POST", token: eli.token });
-  assert.equal(denied.json.granted, false);
+  const simultaneous = await call("/ptt/start", { method: "POST", token: eli.token });
+  assert.equal(simultaneous.json.granted, true);
+  assert.equal(simultaneous.json.fullDuplex, true);
+  assert.equal(simultaneous.json.requiresPtt, false);
   await call(`/calls/${callId}/ptt/stop`, { method: "POST", token: op.token });
   const reply2 = await call("/ptt/start", { method: "POST", token: eli.token });
   assert.equal(reply2.json.granted, true);

@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.6.0
+# API do Sentinela XP (v1) — servidor v1.7.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -778,6 +778,36 @@ headset, que só chama o endpoint de aceitar).
   do cliente Android chamar `/accept` (não implementado aqui).
   **Nada publicado:** validar em aparelho real antes de subir.
 
+## Ligação full-duplex e aviso de não atendimento (v1.7.0)
+
+- **Config aditiva:** `features.privateCallFullDuplex`,
+  `features.missedCallNotice`,
+  `clientGuidance.calls.individualAudioMode:"full-duplex"`,
+  `groupAudioMode:"push-to-talk"` e
+  `openMicOnIndividualAccept:true`.
+- **Resumo da chamada:** individual ativa com exatamente 2
+  pessoas traz `audioMode:"full-duplex"`, `fullDuplex:true`,
+  `requiresPtt:false`, `speaker:null` e
+  `openMicParticipantIds:[...]`. Os dois podem enviar PCM ao mesmo
+  tempo pelo WS; cliente novo abre o microfone ao aceitar/entrar
+  (com cancelamento de eco) e fecha ao encerrar. `ptt/start` de
+  cliente antigo é concedido para os dois e `ptt/stop` não fecha a
+  ligação. Grupo — e individual em que a central entrou, virando
+  3 pessoas — traz `audioMode:"push-to-talk"` e mantém floor de um
+  falante por vez, com prioridade da central.
+- **Aviso automático:** `call-rejected`/`call-timeout` criam
+  mensagem persistente `kind:"missed-call"`, `system:true`,
+  `text:"<nome> não pôde atender sua chamada."` (ou "não
+  atendeu"), `audioAvailable:false`, `autoplayEligible:false`,
+  para quem chamou; se quem chamou é colaborador, uma cópia vai
+  para a central (`recipientRole:"operator"`). O evento terminal
+  traz `missedCallNotice`/`missedCallNoticeText` e um evento
+  `missed-call-notice` avisa quem chamou/central online. Não entra
+  em `/messages/pending`, não toca sozinho e não pode ser
+  cancelado. O recado de voz continua opcional.
+- Desligável com `SENTINELA_PRIVATE_CALL_FULL_DUPLEX=0` e
+  `SENTINELA_MISSED_CALL_NOTICE=0`.
+
 ## Canal de áudio (voz ao vivo pelo servidor)
 
 Disponível quando `audio.enabled` for `true`: voz geral nos modos
@@ -1361,6 +1391,8 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
 | `PRIVATE_CALL_TIMEOUT_MS` | inatividade até encerrar a chamada (grupo/individual/privada; padrão 300000 = 5 min) |
 | `PRIVATE_CALL_RING_TIMEOUT_MS` | toque da chamada privada até `call-timeout` (v1.6.0; padrão 30000) |
 | `SENTINELA_PRIVATE_CALL_RING` | toque da privada: ligado por padrão; `0` volta a entrar direto |
+| `SENTINELA_PRIVATE_CALL_FULL_DUPLEX` | individual de 2 pessoas com microfone aberto dos dois lados (v1.7.0; padrão ligado, `0` volta ao PTT) |
+| `SENTINELA_MISSED_CALL_NOTICE` | aviso automático de não atendimento (v1.7.0; padrão ligado, `0` desliga) |
 | `VOICE_MESSAGE_MAX_BYTES` | tamanho máximo da mensagem (padrão 2097152 = 2 MB) |
 | `VOICE_MESSAGE_TTL_MS` | validade do áudio da normal p/ ouvir/replay antes de expirar (padrão 86400000 = 24 h) |
 | `VOICE_MESSAGE_AUTOPLAY_TTL_MS` | validade de autoplay da normal: passou sem ouvir, não toca sozinha p/ aquele destinatário (padrão 7200000 = 2 h; recado não tem essa validade) |

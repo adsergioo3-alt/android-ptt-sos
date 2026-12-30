@@ -80,7 +80,11 @@ test("config: modo message padrão, features, orientações e negociação", asy
     selectableParticipants: true, busyStatus: true, callWaiting: true,
     operatorInterrupt: true, busyRecado: true, privateCallRing: true,
     privateCallRingTimeoutMs: 30000, declarePrivateCallRingCapability: true,
-    ringAcceptReject: true, offerRecadoOnRejectOrTimeout: true });
+    ringAcceptReject: true, offerRecadoOnRejectOrTimeout: true,
+    privateCallFullDuplex: true, individualAudioMode: "full-duplex",
+    groupAudioMode: "push-to-talk", groupPushToTalk: true,
+    openMicOnIndividualAccept: true, missedCallNotice: true,
+    missedCallNoticeKind: "missed-call" });
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
     assert.equal(plain.json.features[f], true, f);
@@ -426,7 +430,11 @@ test("modo message: geral ao vivo recusado, chamadas funcionam; hybrid reativa o
       selectableParticipants: false, busyStatus: false, callWaiting: false,
       operatorInterrupt: false, busyRecado: false, privateCallRing: false,
       privateCallRingTimeoutMs: 30000, declarePrivateCallRingCapability: true,
-      ringAcceptReject: false, offerRecadoOnRejectOrTimeout: false });
+      ringAcceptReject: false, offerRecadoOnRejectOrTimeout: false,
+      privateCallFullDuplex: false, individualAudioMode: "push-to-talk",
+      groupAudioMode: "push-to-talk", groupPushToTalk: true,
+      openMicOnIndividualAccept: false, missedCallNotice: false,
+      missedCallNoticeKind: "missed-call" });
     for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
         "operatorInterrupt", "busyRecado"])
       assert.equal(config.json.features[f], false, f);

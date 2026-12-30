@@ -22,7 +22,7 @@ test("sem WebRTC: nenhum peer/track silenciosa/replaceTrack", () => {
 });
 
 test("microfone só captura com floor concedido e libera ao desligar", () => {
-  assert.ok(app.indexOf("await setMic(true)") > app.indexOf("PTT: floor concedido"));
+  assert.ok(app.lastIndexOf("await setMic(true)") > app.indexOf("PTT: floor concedido"));
   assert.match(app, /stopMicStream\(stream, "fim da transmissão"\)/);
   assert.match(app, /stream\.getTracks\(\)\.forEach\(\(t\) => t\.stop\(\)\)/);
 });

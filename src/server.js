@@ -178,6 +178,31 @@ function privateCallRingConfig() {
   return { enabled: privateCallRingEnabled(),
     timeoutMs: privateCallRingTimeoutMs() };
 }
+// Ligação privada full-duplex (v1.7.0): individual ativa com
+// exatamente duas pessoas tem microfone aberto dos dois lados, como
+// telefonema — sem PTT/floor exclusivo. Grupo (e individual em que
+// a central entrou, virando 3 pessoas) mantém um falante por vez.
+function privateCallFullDuplexEnabled() {
+  if (!callsEnabled()) return false;
+  const raw = String(process.env.SENTINELA_PRIVATE_CALL_FULL_DUPLEX ?? "")
+    .trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(raw);
+}
+function missedCallNoticeEnabled() {
+  if (!privateCallRingEnabled()) return false;
+  const raw = String(process.env.SENTINELA_MISSED_CALL_NOTICE ?? "")
+    .trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(raw);
+}
+function isFullDuplexCall(call) {
+  return !!call && privateCallFullDuplexEnabled() &&
+    call.type === "individual" && (call.state || "active") === "active" &&
+    call.participants.size === 2;
+}
+function callAudioMode(call) {
+  if (!call || call.state === "ringing") return "ringing";
+  return isFullDuplexCall(call) ? "full-duplex" : "push-to-talk";
+}
 // Quase ao vivo (v1.5.0): ligado por padrão; só
 // SENTINELA_NEAR_LIVE=0 (ou false/off/no) desliga. O servidor manda
 // chunkMs/bufferMs no /config e o cliente obedece.
@@ -309,6 +334,13 @@ function configSnapshot(clientProtocol = null) {
       // direto. privateCallRinging é alias aditivo do mesmo valor.
       privateCallRing: privateCallRing.enabled,
       privateCallRinging: privateCallRing.enabled,
+      // v1.7.0: individual ativa de 2 pessoas = telefonema
+      // full-duplex (microfone aberto dos dois lados, sem PTT);
+      // grupo continua um falante por vez. Recusa/sem resposta
+      // gera aviso persistente de não atendimento.
+      privateCallFullDuplex: privateCallFullDuplexEnabled(),
+      fullDuplexPrivateCall: privateCallFullDuplexEnabled(),
+      missedCallNotice: missedCallNoticeEnabled(),
     },
     capabilities: {
       voiceMessageMaxBytes: voiceMaxBytes(),
@@ -324,6 +356,9 @@ function configSnapshot(clientProtocol = null) {
       nearLive,
       // v1.6.0 (aditivo): toque da chamada privada.
       privateCallRing,
+      // v1.7.0 (aditivo): modo de áudio por tipo de chamada.
+      privateCallFullDuplex: privateCallFullDuplexEnabled(),
+      missedCallNotice: missedCallNoticeEnabled(),
     },
     // Orientações para o cliente montar a tela sem regra fixa no APK.
     clientGuidance: {
@@ -370,6 +405,17 @@ function configSnapshot(clientProtocol = null) {
         declarePrivateCallRingCapability: true,
         ringAcceptReject: privateCallRing.enabled,
         offerRecadoOnRejectOrTimeout: privateCallRing.enabled,
+        // v1.7.0: depois do aceite, individual de 2 pessoas abre
+        // o microfone dos dois lados (sem apertar botão). Se a
+        // central entrar e virar 3 pessoas, volta a um por vez.
+        privateCallFullDuplex: privateCallFullDuplexEnabled(),
+        individualAudioMode: privateCallFullDuplexEnabled()
+          ? "full-duplex" : "push-to-talk",
+        groupAudioMode: "push-to-talk",
+        groupPushToTalk: true,
+        openMicOnIndividualAccept: privateCallFullDuplexEnabled(),
+        missedCallNotice: missedCallNoticeEnabled(),
+        missedCallNoticeKind: "missed-call",
       },
       // v1.6.0 (mesmo objeto): declare capabilities.privateCallRing
       // no /join, no heartbeat ou no auth do WS p/ receber o toque;
@@ -380,6 +426,8 @@ function configSnapshot(clientProtocol = null) {
         groupAutoJoin: true,
         operatorInterruptDirect: true,
         audioOnlyAfterAccept: true,
+        fullDuplexAfterAccept: privateCallFullDuplexEnabled(),
+        missedCallNoticeOnRejectOrTimeout: missedCallNoticeEnabled(),
       },
       // Quase ao vivo: no modo message, sem recado e com
       // enabled=true, o botão falar envia pedaços numerados de PCM
@@ -427,6 +475,9 @@ function configSnapshot(clientProtocol = null) {
     callsEnabled: calls,
     // v1.6.0 (aditivo, mesmo objeto de capabilities/clientGuidance).
     privateCallRing,
+    // v1.7.0 (aditivo).
+    privateCallFullDuplex: privateCallFullDuplexEnabled(),
+    missedCallNotice: missedCallNoticeEnabled(),
     voiceMessage: {
       maxBytes: voiceMaxBytes(),
       ttlMs: voiceTtlMs(),
@@ -513,14 +564,17 @@ function normalizeMessage(m) {
     role: m.sender?.role || "operator",
     normalized: m.sender?.normalized || normalizeName(m.sender?.name || "Central"),
   };
-  // kind: "message" (normal, com validade de autoplay) ou "recado"
+  // kind: "message" (normal, com validade de autoplay), "recado"
   // (recado ao entrar da central: privado p/ colaborador nomeado,
-  // sem validade de autoplay). Mensagem antiga sem kind = normal.
-  const kind = (m.kind === "recado" || m.recado === true) ? "recado" : "message";
+  // sem validade de autoplay) ou "missed-call" (v1.7.0: aviso de
+  // texto do sistema, sem áudio, quando a privada é recusada ou
+  // ninguém atende). Mensagem antiga sem kind = normal.
+  const kind = m.kind === "missed-call" ? "missed-call"
+    : (m.kind === "recado" || m.recado === true) ? "recado" : "message";
   // scope "group" (v1.5.0, quase ao vivo p/ selecionados): só os
   // recipientKeys ouvem — isolamento igual ao privado, p/ vários.
   // Cliente antigo só vê a mensagem se for um dos destinatários.
-  const scope = kind === "recado" ? "private"
+  const scope = (kind === "recado" || kind === "missed-call") ? "private"
     : (m.scope === "general" || m.scope === "group" ? m.scope : "private");
   const recipientKeys = scope === "group" && Array.isArray(m.recipientKeys)
     ? m.recipientKeys.filter((k) => typeof k === "string") : null;
@@ -555,6 +609,13 @@ function normalizeMessage(m) {
     // vivo. nearLiveTxId deixa o cliente suprimir o autoplay
     // duplicado de quem já ouviu os pedaços.
     recipientKeys, recipients,
+    // v1.7.0: aviso de não atendimento é texto do sistema, sem
+    // arquivo de áudio; clientes novos mostram o texto e clientes
+    // antigos só veem audioAvailable=false (nunca autoplay).
+    system: kind === "missed-call" || m.system === true,
+    text: typeof m.text === "string" ? m.text : null,
+    missedCall: kind === "missed-call" && m.missedCall &&
+        typeof m.missedCall === "object" ? { ...m.missedCall } : null,
     nearLive: m.nearLive === true,
     nearLiveTxId: typeof m.nearLiveTxId === "string" ? m.nearLiveTxId : null,
     durationSec: typeof m.durationSec === "number" ? m.durationSec : null,
@@ -615,13 +676,14 @@ function receiptOf(m, identity) {
   return identity ? (m.receipts[identity.key] || null) : null;
 }
 function audioAvailable(m) {
-  return !!m.file && m.status !== "cancelled" && m.status !== "expired";
+  return m.kind !== "missed-call" && !!m.file &&
+    m.status !== "cancelled" && m.status !== "expired";
 }
 // ----- validade de autoplay / expirada por destinatário / recado -----
 // Recado nunca expira p/ autoplay (autoplayExpiresAt = null): entra
 // na fila ao entrar até ser ouvido. Normal: criada + autoplay TTL.
 function autoplayExpiresAtMs(m) {
-  if (m.kind === "recado") return null;
+  if (m.kind === "recado" || m.kind === "missed-call") return null;
   const created = Date.parse(m.createdAt);
   return Number.isNaN(created) ? null : created + voiceAutoplayTtlMs();
 }
@@ -633,6 +695,7 @@ function autoplayPassed(m, now = Date.now()) {
 // validade de autoplay (ou áudio já expirado pelo TTL), sem ter sido
 // cancelada. Quem ouviu (mesmo manualmente depois) não está expirado.
 function expiredForIdentity(m, identity, now = Date.now()) {
+  if (m.kind === "missed-call") return false;
   if (!isRecipientParty(m, identity)) return false;
   if (m.status === "cancelled" || receiptOf(m, identity)?.playedAt) return false;
   return autoplayPassed(m, now) || m.status === "expired";
@@ -655,6 +718,7 @@ function recadoHeldFor(m, identity) {
 // disponível e (recado OU dentro da validade de autoplay). Recado
 // p/ ocupado fica represado (autoplayEligible=false enquanto busy).
 function autoplayEligibleFor(m, identity, now = Date.now()) {
+  if (m.kind === "missed-call") return false; // aviso de texto, sem autoplay
   return audioAvailable(m) && isRecipientParty(m, identity) &&
     !receiptOf(m, identity)?.playedAt && !autoplayPassed(m, now) &&
     !recadoHeldFor(m, identity);
@@ -695,7 +759,8 @@ function markExpiredForIdentity(identity, now = Date.now()) {
   let marked = 0;
   for (const raw of store.listMessages()) {
     const m = normalizeMessage(raw);
-    if (m.kind === "recado" || m.status === "cancelled") continue;
+    if (m.kind === "recado" || m.kind === "missed-call" ||
+        m.status === "cancelled") continue;
     if (!isRecipientParty(m, identity) || !autoplayPassed(m, now)) continue;
     const receipt = receiptOf(m, identity);
     if (receipt?.playedAt || receipt?.expiredAt) continue;
@@ -733,7 +798,8 @@ function expiredSummaryForIdentity(identity, now = Date.now()) {
   markExpiredForIdentity(identity, now);
   const cutoff = now - voiceRetentionMs();
   const expired = store.listMessages().map(normalizeMessage)
-    .filter((m) => m.kind !== "recado" && m.status !== "cancelled" &&
+    .filter((m) => m.kind !== "recado" && m.kind !== "missed-call" &&
+      m.status !== "cancelled" &&
       isRecipientParty(m, identity) &&
       !receiptOf(m, identity)?.playedAt && autoplayPassed(m, now) &&
       Date.parse(m.createdAt) >= cutoff)
@@ -823,6 +889,89 @@ function pushMessageStatus(m) {
   const ids = [...new Set([...operatorIds(), ...onlineIdsForKey(senderKeyOf(n))])];
   if (ids.length) pushEvent("voice-message-status", { message: messageSummary(n) }, { to: ids });
 }
+// Aviso automático de não atendimento (v1.7.0): recusa ou timeout
+// da privada gera mensagem de TEXTO persistente (kind
+// "missed-call", sem áudio/autoplay) p/ quem chamou. Se quem chamou
+// é colaborador, a central também recebe uma cópia (qualquer sessão
+// da central, inclusive ao entrar depois). Não substitui o recado:
+// quem chamou continua podendo deixar recado de voz.
+function createMissedCallNotice(call, outcome) {
+  if (!missedCallNoticeEnabled() ||
+      !["rejected", "timeout"].includes(outcome)) return null;
+  const now = new Date();
+  const callerName = call.callerName || "quem chamou";
+  const recipientName = call.recipientName || "A pessoa";
+  const textForCaller = outcome === "rejected"
+    ? `${recipientName} não pôde atender sua chamada.`
+    : `${recipientName} não atendeu sua chamada.`;
+  const textForCentral = outcome === "rejected"
+    ? `${recipientName} não pôde atender a chamada de ${callerName}.`
+    : `${recipientName} não atendeu a chamada de ${callerName}.`;
+  const base = {
+    kind: "missed-call", recado: false, system: true, scope: "private",
+    sender: { id: call.recipientId, name: recipientName,
+      role: call.recipientRole || "collaborator",
+      normalized: normalizeName(recipientName) },
+    missedCall: {
+      callId: call.id, sessionId: call.id, outcome,
+      caller: { id: call.callerId, name: callerName, role: call.callerRole },
+      recipient: { id: call.recipientId, name: recipientName,
+        role: call.recipientRole },
+      priority: !!call.priority,
+    },
+    durationSec: null, receipts: {},
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + voiceRetentionMs()).toISOString(),
+    mime: "text/plain", status: "pending",
+    deliveredAt: null, playedAt: null, cancelledAt: null, expiredAt: null,
+    file: null,
+  };
+  const message = store.addMessage({
+    ...base, id: crypto.randomUUID(), text: textForCaller,
+    recipient: callerName, recipientNormalized: normalizeName(callerName),
+    recipientRole: call.callerRole || "collaborator",
+    sizeBytes: Buffer.byteLength(textForCaller),
+  });
+  let centralMessage = null;
+  if (call.callerRole !== "operator") {
+    centralMessage = store.addMessage({
+      ...base, id: crypto.randomUUID(), text: textForCentral,
+      recipient: "Central", recipientNormalized: null,
+      recipientRole: "operator",
+      sizeBytes: Buffer.byteLength(textForCentral),
+    });
+  }
+  appendMessageAudit({
+    type: "missed-call-notice", startedAt: now.toISOString(),
+    messageId: message.id,
+    centralMessageId: centralMessage?.id || null,
+    callId: call.id, outcome,
+    caller: { name: callerName, role: call.callerRole },
+    recipient: { name: recipientName, role: call.recipientRole },
+  });
+  const callerIdentity = {
+    id: call.callerId, name: callerName, role: call.callerRole,
+    normalized: normalizeName(callerName),
+    key: identityKey(call.callerRole, normalizeName(callerName)),
+  };
+  return { message, centralMessage, text: textForCaller,
+    summary: messageSummaryFor(message, callerIdentity) };
+}
+function pushMissedCallNotice(call, notice) {
+  if (!notice) return;
+  const targets = [...new Set([
+    ...(presence.has(call.callerId) ? [call.callerId] : []),
+    ...(call.callerRole !== "operator" ? operatorIds() : []),
+  ])];
+  if (!targets.length) return;
+  pushEvent("missed-call-notice", {
+    message: notice.summary,
+    centralMessageId: notice.centralMessage?.id || null,
+    text: notice.text, callId: call.id, sessionId: call.id,
+    outcome: notice.message.missedCall?.outcome || null,
+  }, { to: targets });
+}
+
 // Registra entregue/ouvida DESTA pessoa sem apagar o áudio (geral tem
 // vários ouvintes e todo mundo pode ouvir de novo até expirar).
 // deliveredAt/playedAt do topo = primeira vez de qualquer um (compat).
@@ -1137,7 +1286,12 @@ const relay = new AudioRelay({
       if (call.state === "ringing") return null;
       // Dentro de chamada o áudio só sai com o floor da sessão e
       // com as chamadas ligadas — vale também no modo message.
-      if (!callsEnabled() || call.speaker !== userId) return null;
+      if (!callsEnabled()) return null;
+      const fullDuplex = isFullDuplexCall(call);
+      // Full-duplex: os dois participantes transmitem ao mesmo
+      // tempo, sem floor exclusivo. Grupo/3 pessoas: só o speaker.
+      if (!fullDuplex && call.speaker !== userId) return null;
+      if (fullDuplex && !call.participants.has(userId)) return null;
       touchCall(call); // falar conta como atividade (timeout)
       const peerId = call.type === "individual"
         ? [...call.participants.keys()].find((id) => id !== userId) || null
@@ -1145,6 +1299,8 @@ const relay = new AudioRelay({
       return {
         scope: call.legacyPrivate ? "private" : call.type,
         callId: call.id,
+        audioMode: callAudioMode(call),
+        fullDuplex,
         peerId,
         participants: [...call.participants.values()]
           .map((u) => ({ id: u.id, name: u.name, role: u.role })),
@@ -1299,7 +1455,16 @@ function callSummary(call, extra = {}) {
     startedBy: { ...call.startedBy },
     startedAt: call.startedAt,
     participants,
-    speaker: call.speaker, // quem transmite na sessão (ou null)
+    // No full-duplex não há speaker exclusivo: speaker fica null
+    // p/ cliente antigo não achar que o outro tomou o canal.
+    speaker: isFullDuplexCall(call) ? null : call.speaker,
+    // v1.7.0 (aditivo): cliente novo abre o microfone sozinho na
+    // individual de 2 pessoas; grupo continua apertando p/ falar.
+    audioMode: callAudioMode(call),
+    fullDuplex: isFullDuplexCall(call),
+    requiresPtt: !isFullDuplexCall(call) && call.state !== "ringing",
+    openMicParticipantIds: isFullDuplexCall(call)
+      ? [...call.participants.keys()] : [],
     // v1.3.0: quem foi selecionado na criação (grupo com lista =
     // escolhidos + starter; sem lista = presentes livres; individual
     // = o par). Participantes atuais podem mudar depois.
@@ -1435,8 +1600,16 @@ function addCallParticipant(call, userId, { byId = null, reason = null,
     recordChange = true } = {}) {
   const snapshot = participantSnapshot(userId);
   if (!snapshot) return false;
+  const wasFullDuplex = isFullDuplexCall(call);
   clearGeneralFloorFor([userId]);
   call.participants.set(userId, snapshot);
+  if (wasFullDuplex && !isFullDuplexCall(call)) {
+    // Central entrou na ligação de 2 pessoas: vira conversa de 3,
+    // microfones abertos fecham e volta um falante por vez.
+    call.speaker = null;
+    for (const id of callParticipantIds(call))
+      relay.endTransmission(id, "audio-mode-changed");
+  }
   call.everParticipants.set(userId, snapshot);
   userCall.set(userId, call.id);
   touchCall(call);
@@ -1624,8 +1797,8 @@ function activateRingingCall(call, { byId = null, reason = "accepted" } = {}) {
 }
 // Recusa/timeout/cancelamento/interrupção do toque: encerra a
 // sessão sem nunca ter liberado áudio, avisa só o par e deixa
-// claro p/ quem chamou que dá p/ oferecer recado (reutiliza o
-// recado existente; nada é criado automaticamente).
+// claro p/ quem chamou que dá p/ oferecer recado. Recusa/timeout
+// também criam o aviso persistente de não atendimento (v1.7.0).
 function terminateRingingCall(call, outcome,
     { byId = null, reason = null, deliverPending = true,
       deliverPendingTo = null } = {}) {
@@ -1660,6 +1833,7 @@ function terminateRingingCall(call, outcome,
     ringRecadoGrants.set(`${callerKey}->${recipientKey}`,
       Date.now() + RING_RECADO_GRANT_MS);
   }
+  const missedNotice = createMissedCallNotice(call, outcome);
   const eventType = outcome === "rejected" ? "call-rejected"
     : outcome === "timeout" ? "call-timeout" : "call-cancelled";
   pushEvent(eventType, ringPayload(call, {
@@ -1668,7 +1842,10 @@ function terminateRingingCall(call, outcome,
     recadoFor: offerRecado
       ? { id: call.recipientId, name: call.recipientName,
           role: call.recipientRole } : null,
+    missedCallNotice: missedNotice ? missedNotice.summary : null,
+    missedCallNoticeText: missedNotice?.text || null,
   }), { to: participantIds });
+  pushMissedCallNotice(call, missedNotice);
   if (call.legacyPrivate)
     pushEvent("private-call-ended",
       { call: callSummary(call), reason: reason || outcome },
@@ -1817,7 +1994,9 @@ function endCall(call, reason = "ended", { deliverPendingTo = null } = {}) {
     return;
   }
   clearRingTimer(call);
-  if (call.speaker) relay.endTransmission(call.speaker, "call-ended");
+  // Full-duplex pode ter duas transmissões abertas: encerra todas.
+  for (const id of callParticipantIds(call))
+    relay.endTransmission(id, "call-ended");
   call.speaker = null;
   const participantIds = callParticipantIds(call);
   const endedAt = new Date().toISOString();
@@ -2031,12 +2210,19 @@ function pullToNewIndividual(operatorId, targetId, { legacyPrivate = false } = {
   return call;
 }
 
-// Floor da sessão: um por vez; operador preempta (toma de quem está
-// falando, encerrando a transmissão dele); os outros só com o floor
-// livre. Retorna true se concedeu.
+// Floor da sessão. Grupo (ou individual com 3 pessoas): um por
+// vez; operador preempta. Individual ativa de 2 pessoas
+// (full-duplex, v1.7.0): não há floor exclusivo — ptt/start de
+// cliente antigo é concedido p/ os dois ao mesmo tempo, sem
+// evento call-floor que feche o microfone do outro, e ptt/stop
+// não derruba a ligação (quem encerra é /end ou /leave).
 function grantCallFloor(call, userId) {
   if (call.state === "ringing") return false; // áudio só após aceite
   touchCall(call);
+  if (isFullDuplexCall(call)) {
+    call.speaker = null;
+    return call.participants.has(userId);
+  }
   const isOperator = presence.get(userId)?.role === "operator";
   if (call.speaker && call.speaker !== userId && !isOperator) return false;
   if (call.speaker && call.speaker !== userId)
@@ -2050,6 +2236,10 @@ function grantCallFloor(call, userId) {
 }
 function releaseCallFloor(call, userId) {
   touchCall(call);
+  if (isFullDuplexCall(call)) {
+    call.speaker = null;
+    return; // microfone aberto dos dois lados até encerrar a ligação
+  }
   if (call.speaker === userId) {
     call.speaker = null;
     relay.endTransmission(userId, "floor-released");
@@ -2867,11 +3057,17 @@ const server = http.createServer(async (req, res) => {
           speaker: null, code: "call_ringing", state: "ringing",
           sessionId: call.id });
       const granted = grantCallFloor(call, me);
-      return send(res, 200, { granted, scope, callId: call.id, speaker: call.speaker });
+      return send(res, 200, { granted, scope, callId: call.id,
+        speaker: isFullDuplexCall(call) ? null : call.speaker,
+        audioMode: callAudioMode(call), fullDuplex: isFullDuplexCall(call),
+        requiresPtt: !isFullDuplexCall(call) });
     }
     if (action === "ptt/stop") {
       releaseCallFloor(call, me);
-      return send(res, 200, { granted: false, scope, callId: call.id, speaker: call.speaker });
+      return send(res, 200, { granted: false, scope, callId: call.id,
+        speaker: isFullDuplexCall(call) ? null : call.speaker,
+        audioMode: callAudioMode(call), fullDuplex: isFullDuplexCall(call),
+        requiresPtt: !isFullDuplexCall(call) });
     }
   }
 
@@ -3311,6 +3507,9 @@ const server = http.createServer(async (req, res) => {
     // (entregue/baixada mas não ouvida ainda cancela). Apaga o áudio
     // e avisa destinatários online para tirar da fila/lista.
     if (action === "cancel" && req.method === "POST") {
+      if (message.kind === "missed-call")
+        return fail(res, 409, "system_message",
+          "aviso de não atendimento do sistema não pode ser cancelado");
       if (!isSender(message, identity) && myRole !== "operator")
         return fail(res, 403, "cancel_not_allowed",
           "só o remetente ou a central cancelam a mensagem");
@@ -3419,10 +3618,16 @@ const server = http.createServer(async (req, res) => {
             speaker: null, code: "call_ringing", state: "ringing",
             sessionId: call.id });
         const granted = grantCallFloor(call, me);
-        return send(res, 200, { granted, scope, callId: call.id, speaker: call.speaker });
+        return send(res, 200, { granted, scope, callId: call.id,
+          speaker: isFullDuplexCall(call) ? null : call.speaker,
+          audioMode: callAudioMode(call), fullDuplex: isFullDuplexCall(call),
+          requiresPtt: !isFullDuplexCall(call) });
       }
       releaseCallFloor(call, me);
-      return send(res, 200, { granted: false, scope, callId: call.id, speaker: call.speaker });
+      return send(res, 200, { granted: false, scope, callId: call.id,
+        speaker: isFullDuplexCall(call) ? null : call.speaker,
+        audioMode: callAudioMode(call), fullDuplex: isFullDuplexCall(call),
+        requiresPtt: !isFullDuplexCall(call) });
     }
     if (route === "POST /api/v1/ptt/start") {
       // Modo message: floor geral nunca é concedido (granted:false mantém o

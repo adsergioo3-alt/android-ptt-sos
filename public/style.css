@@ -1,4 +1,4 @@
-/* Sentinela XP web v1.6.1 — uma tela só, óbvia no painel estreito:
+/* Sentinela XP web v1.7.0 — sala simples + tela exclusiva de Chamadas:
    estado em palavra simples, FALAR retangular grande no topo, no
    máximo 3 ações secundárias, mensagens e participantes em listas
    simples (3 visíveis, rolagem interna). Sem abas, sem selos, sem
@@ -381,3 +381,63 @@ html[data-theme="light"] #expiredSummary { color: #92400e; }
 
 #callsBtn { font-size: 16px; letter-spacing: .06em; }
 #groupCallBtn { width: 100%; padding: 13px; margin-bottom: 10px; background: linear-gradient(145deg,var(--orange),var(--orange-dark)); color:#fff; font-size:15px; font-weight:900; }
+
+/* v1.7.0 — Chamadas é uma tela exclusiva: ao abrir, some sala,
+   FALAR GERAL, mensagens e demais blocos; fica só voltar, grupo
+   e cards pequenos. Aviso de chamada continua visível porque é
+   parte da escolha de ligar (ocupado/central). */
+body.callsOpen .roomHeader,
+body.callsOpen #speakerBanner,
+body.callsOpen #status,
+body.callsOpen .pttDock,
+body.callsOpen .secondaryActions,
+body.callsOpen #ringingBox,
+body.callsOpen #micNoticeBox,
+body.callsOpen #callPanel,
+body.callsOpen #voiceBox,
+body.callsOpen #expiredSummary,
+body.callsOpen #recadoModeBox,
+body.callsOpen #messagePanel,
+body.callsOpen #versionFooter { display: none !important; }
+.callsScreen { margin: 0; }
+.callsHeader {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 10px;
+}
+.callsHeader h2 { margin: 0; font-size: 22px; }
+#callsBackBtn {
+  background: var(--surface); color: var(--ink);
+  border: 1px solid var(--line); padding: 9px 13px;
+  font-size: 14px; font-weight: 900; white-space: nowrap;
+}
+.callsGroupBar {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
+}
+.callsGroupBar .hint { flex: 1; min-width: 0; margin: 0; }
+#groupCallBtn {
+  width: auto; margin: 0; padding: 10px 13px; white-space: nowrap;
+  background: linear-gradient(145deg,var(--orange),var(--orange-dark));
+  color:#fff; font-size:14px; font-weight:900;
+}
+/* Cards pequenos: marcar p/ grupo, nome/estado e só Ligar. */
+#users { gap: 6px; }
+#users li {
+  flex-wrap: nowrap; min-height: 52px; padding: 6px 8px; gap: 8px;
+}
+#users .avatar { width: 30px; height: 30px; flex-basis: 30px; font-size: 13px; }
+#users .groupCheck {
+  width: 19px; height: 19px; flex: 0 0 auto; accent-color: var(--orange);
+}
+#users .userName { font-size: 14.5px; }
+#users .userStatus { font-size: 12px; }
+#users .userActions { display: flex; flex: 0 0 auto; }
+#users .userActions button {
+  flex: 0 0 auto; padding: 8px 14px; font-size: 13px;
+}
+#messageList, #callParticipants, .selectList {
+  max-height: calc(3 * 62px + 2 * 6px);
+}
+#users {
+  max-height: none; overflow-y: visible; padding-right: 0;
+}
+#handsFreeBtn[hidden] { display: none; }
+#auditBtn { margin-top: 10px; }

@@ -41,7 +41,7 @@ test("floor negado não captura microfone e limpa o estado ligado", () => {
   assert.match(denied.slice(0, 520), /pttOn = false;/);
   assert.match(denied.slice(0, 520), /microfone não capturado/);
   assert.doesNotMatch(denied.slice(0, 520), /setMic\(true\)|requestMicStream/);
-  assert.ok(app.indexOf("await setMic(true)") > app.indexOf("PTT: floor concedido"));
+  assert.ok(app.lastIndexOf("await setMic(true)") > app.indexOf("PTT: floor concedido"));
 });
 
 test("desligar libera mic e floor; falha de mic devolve o floor", () => {

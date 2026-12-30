@@ -1,7 +1,6 @@
-// Web v1.6.0: uma tela só, óbvia no painel estreito do Conecta Hub.
-// FALAR retangular grande no topo, no máximo 3 ações secundárias
-// visíveis com nomes claros, listas simples de 3 com rolagem
-// interna, estados em palavras simples, sem abas/selos/duplicados.
+// Web v1.7.0: sala simples no painel estreito do Conecta Hub e
+// tela EXCLUSIVA de Chamadas (voltar, grupo e cards pequenos só
+// com Ligar). FALAR retangular grande no topo da sala.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -29,11 +28,13 @@ test("no máximo 3 ações secundárias visíveis, nomes claros", () => {
   const buttons = [...nav.matchAll(/<button id="([^"]+)"[^>]*>([^<]+)<\/button>/g)];
   assert.ok(buttons.length <= 3, buttons.map((b) => b[1]).join(","));
   assert.deepEqual(buttons.map((b) => b[2].trim()), ["CHAMADAS"]);
-  // Mãos livres mora dentro de Participantes, não na linha.
+  // Mãos livres mora na chamada em grupo, não na linha nem em Chamadas.
   assert.ok(!nav.includes("handsFreeBtn"));
-  const participants = html.slice(html.indexOf('id="participantsPanel"'));
-  assert.ok(participants.includes('id="handsFreeBtn"'));
-  assert.ok(participants.includes('id="auditBtn"'));       // histórico da central
+  const participants = html.slice(html.indexOf('id="participantsPanel"'),
+    html.indexOf('id="messagePanel"'));
+  assert.ok(!participants.includes('id="handsFreeBtn"'));
+  assert.ok(!participants.includes('id="auditBtn"'));
+  assert.ok(html.includes('id="handsFreeBtn"'));
 });
 
 test("sem abas, selos, duplicados ou texto técnico na sala", () => {
@@ -59,9 +60,9 @@ test("estados em palavras simples: Livre, Gravando, Chamando, Ocupado", () => {
   assert.doesNotMatch(app, /centralSeal|busySeal|freeSeal|msgBadge/);
 });
 
-test("listas simples mostram 3 itens e rolam por dentro", () => {
+test("mensagens mostram 3 itens e rolam por dentro", () => {
   assert.match(css,
-    /#messageList, #users, #callParticipants, \.selectList \{[^}]*max-height: calc\(3 \* 62px/s);
+    /#messageList, #callParticipants, \.selectList \{[^}]*max-height: calc\(3 \* 62px/s);
   assert.match(css,
     /#messageList, #users, #callParticipants, \.selectList \{[^}]*overflow-y: auto/s);
 });
@@ -86,24 +87,46 @@ test("privada tocando: chamando com cancelar, aceitar/recusar com alerta", () =>
   assert.match(app, /Deixar recado/); // recusada/sem resposta oferece recado
 });
 
-test("lista única de contatos, sem duplicado nem segunda lista", () => {
+test("Chamadas exclusiva: voltar, cards pequenos só com Ligar e grupo discreto", () => {
   assert.equal((html.match(/<ul id="users"><\/ul>/g) || []).length, 1);
   assert.ok(!html.includes("knownNamesList"));
   assert.ok(!html.includes("Recado para quem está fora"));
+  assert.match(html, /id="participantsPanel" class="callsScreen" hidden/);
+  assert.match(html, /id="callsBackBtn" type="button">← Voltar</);
   assert.match(html, /<h2>Chamadas<\/h2>/);
-  assert.match(html, /id="participantsPanel" hidden/); // contatos só dentro de Chamadas
+  assert.match(app, /document\.body\.classList\.toggle\("callsOpen", callsOpen\)/);
+  assert.match(css, /body\.callsOpen #messagePanel/);
+  assert.match(css, /body\.callsOpen \.pttDock/);
+  assert.match(css, /body\.callsOpen \.secondaryActions/);
+  const calls = html.slice(html.indexOf('id="participantsPanel"'),
+    html.indexOf('id="messagePanel"'));
+  assert.ok(!calls.includes("messageList"));
+  assert.ok(!calls.includes("handsFreeBtn"));
+  assert.ok(!calls.includes("auditBtn"));
   assert.match(app, /const offlineContacts/);
   assert.match(app, /onlineKeys\.has\(identityKeyOf/);
   assert.match(app, /"Fora da sala"/);
-  // Por contato: Ligar, Mensagem e Recado.
-  for (const label of ['"Ligar"', '"Mensagem"', '"Recado"'])
-    assert.ok(app.includes("textContent = " + label), label);
+  // Card: só Ligar (+ caixinha discreta de grupo), sem Mensagem/Recado.
+  assert.ok(app.includes('btn.textContent = "Ligar"'));
+  assert.ok(!app.includes('textContent = "Mensagem"'));
+  assert.ok(!app.includes('textContent = "Recado"'));
+  assert.match(app, /check\.className = "groupCheck"/);
+  assert.match(css, /#users li \{[^}]*min-height: 52px/s);
   assert.match(html, /recado geral para todos/);
+});
+
+test("individual full-duplex web: microfone aberto, grupo com PTT", () => {
+  assert.match(app, /function isFullDuplexCall/);
+  assert.match(app, /async function syncFullDuplexMic/);
+  assert.match(app, /echoCancellation: true, noiseSuppression: true/);
+  assert.match(app, /"EM LIGAÇÃO"/);
+  assert.match(app, /microfone aberto · fale normalmente/);
+  assert.match(app, /handsFreeBtn"\)\.hidden = !group/);
 });
 
 test("painel estreito sem overflow nem rolagem horizontal", () => {
   assert.match(css, /html, body \{ max-width: 100%; overflow-x: clip; \}/);
   assert.match(css, /main\.appShell \{[^}]*margin: 0 auto;[^}]*min-width: 0;/s);
-  assert.match(css, /#users \.userActions \{ display: flex; gap: 6px; flex: 1 1 100%; \}/);
+  assert.match(css, /#users \.userActions \{ display: flex; flex: 0 0 auto; \}/);
   assert.match(css, /@media \(max-width: 520px\)/);
 });

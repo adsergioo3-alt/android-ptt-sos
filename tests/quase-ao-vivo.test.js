@@ -208,7 +208,7 @@ async function cleanup(pairs) {
 
 test("config: nearLive aditivo no protocolo 2, env manda chunk/buffer e desliga", async () => {
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.6.1");
+  assert.equal(config.version, "1.7.0");
   assert.equal(config.protocolVersion, 2);
   assert.equal(config.features.nearLive, true);
   assert.equal(config.features.groupMessages, true);

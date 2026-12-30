@@ -1,9 +1,33 @@
-# Sentinela XP 📻 — v1.6.1
+# Sentinela XP 📻 — v1.7.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
 PTT (v1.8.0) como projeto limpo e independente — o repositório e o
 serviço antigos não foram alterados.
+
+## Novidade v1.7.0 — Chamadas exclusiva, ligação full-duplex e aviso
+
+- **Web:** **CHAMADAS** abre uma tela exclusiva (← Voltar, chamar
+  grupo e cards pequenos). Cada card tem só **Ligar** e uma
+  caixinha discreta para selecionar para grupo; sem Mensagem/
+  Recado no card e sem mensagens/outros blocos nessa tela.
+- **Individual como telefonema:** toca com Aceitar/Recusar; depois
+  de aceitar, o microfone fica aberto dos dois lados
+  (**full-duplex**, sem apertar botão), com cancelamento de eco do
+  navegador/Android. **Grupo mantém um falante por vez** (PTT/VOX).
+  Se a central entrar numa individual e virar 3 pessoas, volta a
+  um por vez. Central continua podendo interromper.
+- **Não atendeu:** recusar ou deixar tocar até o timeout gera
+  automaticamente uma mensagem de texto persistente
+  (`kind:"missed-call"`, sem áudio/autoplay) para quem chamou e,
+  se quem chamou é colaborador, cópia para a central. A opção de
+  deixar recado de voz continua.
+- Contrato aditivo no `protocolVersion: 2`:
+  `features.privateCallFullDuplex`, `features.missedCallNotice`,
+  resumo da chamada com `audioMode/fullDuplex/requiresPtt` e
+  evento `missed-call-notice`. Desligável com
+  `SENTINELA_PRIVATE_CALL_FULL_DUPLEX=0` /
+  `SENTINELA_MISSED_CALL_NOTICE=0`.
 
 ## A ideia central: cliente fino dirigido pelo backend
 

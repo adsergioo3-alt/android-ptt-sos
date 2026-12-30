@@ -144,7 +144,7 @@ const pcmFrame = () => {
 
 test("config v1.3.0: features/guidance novas e busy sem revelar participantes", async () => {
   const { json } = await call("/config");
-  assert.equal(json.version, "1.6.1");
+  assert.equal(json.version, "1.7.0");
   assert.equal(json.protocolVersion, 2);
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
@@ -566,7 +566,7 @@ test("web limpa: login, sala, seleção, ocupado, mãos livres", () => {
       "room", "roomVersion", "meLabel", "leaveBtn", "speakerBanner",
       "messagePanel", "participantsPanel", "callsBtn",
       "groupCallBtn", "handsFreeBtn", "pttBtn",
-      "groupSelectBox", "groupSelectList", "groupConfirmBtn",
+      "callsBackBtn",
       "manageBox", "manageList", "manageAddBtn",
       "callNoticeBox", "callNoticeText", "callNoticeActions"])
     assert.match(html, new RegExp(`id="${id}"`), id);

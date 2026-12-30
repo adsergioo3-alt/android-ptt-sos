@@ -185,7 +185,11 @@ test("config: chamadas ligadas no modo message, guidance completa", async () => 
     selectableParticipants: true, busyStatus: true, callWaiting: true,
     operatorInterrupt: true, busyRecado: true, privateCallRing: true,
     privateCallRingTimeoutMs: 30000, declarePrivateCallRingCapability: true,
-    ringAcceptReject: true, offerRecadoOnRejectOrTimeout: true });
+    ringAcceptReject: true, offerRecadoOnRejectOrTimeout: true,
+    privateCallFullDuplex: true, individualAudioMode: "full-duplex",
+    groupAudioMode: "push-to-talk", groupPushToTalk: true,
+    openMicOnIndividualAccept: true, missedCallNotice: true,
+    missedCallNoticeKind: "missed-call" });
   for (const f of ["selectableGroupCall", "busyStatus", "callWaiting",
       "operatorInterrupt", "busyRecado"])
     assert.equal(json.features[f], true, f);
@@ -359,31 +363,32 @@ test("individual: só o par ouve/recebe eventos; terceiro isolado; ocupado 409",
     { method: "POST", token: c.token });
   assert.equal(forbidden.status, 403);
 
-  // Ana fala: só Bia ouve; Caio, nada (nem tx-start).
+  // Full-duplex (v1.7.0): os dois transmitem ao mesmo tempo, sem
+  // PTT/floor exclusivo; só o par ouve, Caio nada (nem tx-start).
+  assert.equal(summary.fullDuplex, true);
+  assert.equal(summary.audioMode, "full-duplex");
+  assert.equal(summary.requiresPtt, false);
   const floorA = await call(`/calls/${summary.id}/ptt/start`,
     { method: "POST", token: a.token });
-  assert.deepEqual([floorA.json.granted, floorA.json.scope], [true, "individual"]);
+  assert.deepEqual([floorA.json.granted, floorA.json.scope,
+    floorA.json.fullDuplex], [true, "individual", true]);
   const floorB = await call(`/calls/${summary.id}/ptt/start`,
     { method: "POST", token: b.token });
-  assert.equal(floorB.json.granted, false);
+  assert.equal(floorB.json.granted, true);
   for (let i = 0; i < 3; i++) wa.sendBinary(pcmFrame(4000));
+  wb.sendBinary(pcmFrame(5000));
   await sleep(200);
-  await call(`/calls/${summary.id}/ptt/stop`, { method: "POST", token: a.token });
   const txB = await wb.waitFor((m) => m.kind === "text" && m.data.type === "tx-start");
   assert.equal(txB.data.scope, "individual");
   assert.equal(wb.binaries().length, 3);
-  assert.equal(wc.binaries().length, 0);
-  assert.equal(wc.texts("tx-start").length, 0);
-
-  // Bia responde; só Ana ouve.
-  const floorB2 = await call(`/calls/${summary.id}/ptt/start`,
-    { method: "POST", token: b.token });
-  assert.equal(floorB2.json.granted, true);
-  wb.sendBinary(pcmFrame(5000));
-  await sleep(200);
-  await call(`/calls/${summary.id}/ptt/stop`, { method: "POST", token: b.token });
   assert.equal(wa.binaries().length, 1);
   assert.equal(wc.binaries().length, 0);
+  assert.equal(wc.texts("tx-start").length, 0);
+  // ptt/stop de cliente antigo não fecha a ligação full-duplex.
+  await call(`/calls/${summary.id}/ptt/stop`, { method: "POST", token: a.token });
+  wa.sendBinary(pcmFrame(4000));
+  await sleep(200);
+  assert.equal(wb.binaries().length, 4);
 
   // Qualquer participante da individual encerra; terceiro nem o fim vê.
   const ended = await call(`/calls/${summary.id}/end`,
