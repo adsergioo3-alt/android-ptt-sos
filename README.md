@@ -1,9 +1,26 @@
-# Sentinela XP 📻 — v1.7.0
+# Sentinela XP 📻 — v1.8.0
 
 Backend novo do rádio PTT para equipes de segurança, já no desenho final:
 **o servidor manda, o cliente obedece**. Nasceu da evolução do Sentinela
 PTT (v1.8.0) como projeto limpo e independente — o repositório e o
 serviço antigos não foram alterados.
+
+## Novidade v1.8.0 — Áudio perdido não toca sozinho
+
+- Mensagem normal que chegou com a pessoa **offline, fora da sala ou
+  ocupada em chamada** nunca toca automática ao entrar/voltar, mesmo
+  recente. Fica na lista para ouvir manualmente, com resumo discreto
+  de não ouvidas (`unreadSummary`).
+- Quem já está **online e livre** continua ouvindo a mensagem nova
+  na hora (entrega `delivery:"live"`, janela curta `autoplayUntil`).
+- **Exceção intencional:** recado da central para quando entrar (e
+  recado ao ocupado) continua tocando automático ao entrar/sair da
+  chamada, porque foi deixado de propósito para isso.
+- O servidor manda a regra no `/config`
+  (`features.missedMessageAutoplay:false`,
+  `clientGuidance.messages.missedMessageAutoplay:false`,
+  `messageAutoplay`); web e Android obedecem e têm defesa própria.
+  `SENTINELA_MISSED_MESSAGE_AUTOPLAY=1` restaura a fila antiga.
 
 ## Novidade v1.7.0 — Chamadas exclusiva, ligação full-duplex e aviso
 

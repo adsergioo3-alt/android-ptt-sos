@@ -143,11 +143,12 @@ test("geral: entrega a todos online e a quem entra depois; receipts e replay", a
   const pendingBia = await call("/messages/pending", { token: bia.token });
   assert.ok(!pendingBia.json.messages.some((m) => m.id === msg.id));
 
-  // Quem entra depois (dentro da validade) recebe na fila do join.
+  // Quem entra depois perdeu o áudio: fora da fila, só no resumo.
   const duda = await join("Duda Geral");
-  assert.ok(duda.pendingMessages.some((m) => m.id === msg.id));
+  assert.ok(!duda.pendingMessages.some((m) => m.id === msg.id));
+  assert.ok(duda.unreadSummary.count >= 1);
 
-  // Caio baixa (delivered dele) e ouve (played dele); Duda continua pendente.
+  // Caio baixa (delivered dele) e ouve (played dele); Duda ouve manual.
   assert.equal((await download(caio.token, msg.id)).status, 200);
   const played = await call(`/messages/${msg.id}/played`,
     { method: "POST", token: caio.token });
@@ -159,7 +160,8 @@ test("geral: entrega a todos online e a quem entra depois; receipts e replay", a
   assert.equal(played.json.message.status, "played"); // agregado: alguém ouviu
 
   const pendingDuda = await call("/messages/pending", { token: duda.token });
-  assert.ok(pendingDuda.json.messages.some((m) => m.id === msg.id));
+  assert.ok(!pendingDuda.json.messages.some((m) => m.id === msg.id));
+  assert.ok(pendingDuda.json.unreadSummary.count >= 1);
   const pendingCaio = await call("/messages/pending", { token: caio.token });
   assert.ok(!pendingCaio.json.messages.some((m) => m.id === msg.id));
 
@@ -201,12 +203,12 @@ test("privado colaborador->central: só a central acessa; terceiro 403", async (
   assert.equal(msg.recipientRole, "operator");
   assert.equal(msg.durationSec, 3.3);
 
-  // Central online é avisada e tem a mensagem na fila.
+  // Central online é avisada ao vivo; fila pending é só recado.
   const evOp = await poll(op, op.cursor);
   assert.ok(evOp.json.events.some((e) =>
     e.type === "voice-message-pending" && e.message.id === msg.id));
   const pendingOp = await call("/messages/pending", { token: op.token });
-  assert.ok(pendingOp.json.messages.some((m) => m.id === msg.id));
+  assert.ok(!pendingOp.json.messages.some((m) => m.id === msg.id));
 
   // Terceiro: não lista, não baixa, não confirma, não vê status.
   const listTerceiro = await call("/messages", { token: terceiro.token });
@@ -251,7 +253,8 @@ test("compatibilidade: POST antigo da central ?to=<nome> e offline recebe ao ent
   assert.equal(sent.json.message.status, "pending");
 
   const maria = await join("Maria Offline");
-  assert.ok(maria.pendingMessages.some((m) => m.id === sent.json.message.id));
+  assert.ok(!maria.pendingMessages.some((m) => m.id === sent.json.message.id));
+  assert.ok(maria.unreadSummary.count >= 1);
   assert.equal((await download(maria.token, sent.json.message.id)).status, 200);
   await call(`/messages/${sent.json.message.id}/played`,
     { method: "POST", token: maria.token });
@@ -332,7 +335,8 @@ test("mensagem antiga no state.json (pré-1.8) continua legível", async () => {
   fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
 
   const heitor = await join("Heitor Antigo");
-  assert.ok(heitor.pendingMessages.some((m) => m.id === "antiga-1"));
+  assert.ok(!heitor.pendingMessages.some((m) => m.id === "antiga-1"));
+  assert.ok(heitor.unreadSummary.count >= 1);
   assert.ok(!heitor.pendingMessages.some((m) => m.id === "antiga-2"));
   assert.equal((await download(heitor.token, "antiga-1")).status, 200);
   const played = await call("/messages/antiga-1/played",

@@ -43,12 +43,15 @@
 //   NÃO é apagado quando o primeiro ouve), cancelável pelo remetente
 //   ou pela central enquanto ninguém ouviu. Isolamento no servidor:
 //   terceiro não lista/baixa/confirma privado alheio.
-// - Mensagem atrasada x recado (v1.2.0): mensagem NORMAL não ouvida
-//   só toca sozinha dentro da validade de autoplay
-//   (VOICE_MESSAGE_AUTOPLAY_TTL_MS, padrão 2 h); depois disso sai da
-//   fila de autoplay DAQUELE destinatário (status "expirada" p/ ele,
-//   resumo expiredSummary ao entrar), mas continua no histórico e
-//   ouvível manualmente enquanto o áudio existir (TTL de 24 h).
+// - Áudio perdido x recado (v1.8.0): mensagem NORMAL que chegou
+//   enquanto a pessoa estava offline/fora da sala (ou ocupada em
+//   chamada) NUNCA toca automática ao entrar/voltar, mesmo recente.
+//   Fica na lista p/ ouvir manualmente, com unreadSummary discreto;
+//   expiredSummary continua marcando as antigas sem ouvir. Quem já
+//   está online e livre ouve a mensagem nova na hora (evento ao vivo
+//   com autoplayEligible=true só nesse contexto). O servidor manda
+//   a regra no /config (missedMessageAutoplay=false por padrão;
+//   SENTINELA_MISSED_MESSAGE_AUTOPLAY=1 restaura a fila antiga).
 //   RECADO AO ENTRAR (?to=<nome>&recado=1, central -> colaborador
 //   nomeado) não expira p/ autoplay: fica na fila até ser ouvido,
 //   mesmo dias depois (áudio retido até VOICE_MESSAGE_RETENTION_MS).
@@ -68,7 +71,7 @@
 //   pelo mesmo WS enquanto a pessoa fala; quem declarou
 //   capabilities.nearLive no auth ouve com ~bufferMs de atraso e,
 //   ao encerrar, o servidor monta o WAV e cria a mensagem normal no
-//   histórico (expiração autoplay 2 h, receipts, fila offline).
+//   histórico (receipts e lista manual; perdido não toca sozinho).
 //   App antigo não recebe pedaço — só a mensagem final. Recado NÃO
 //   usa quase ao vivo. Escopos: geral, privado central<->colaborador
 //   e grupo de selecionados online (scope "group" + recipientKeys,
@@ -194,6 +197,27 @@ function missedCallNoticeEnabled() {
     .trim().toLowerCase();
   return !["0", "false", "off", "no"].includes(raw);
 }
+// Áudios perdidos (v1.8.0): por padrão, mensagem normal perdida
+// (offline/fora da sala/ocupado) NÃO toca ao voltar. Só o recado
+// intencional toca ao entrar/sair da chamada. A variável existe
+// para o servidor mandar na regra sem novo cliente; =1 restaura o
+// comportamento antigo de fila pending dentro da validade.
+function missedMessageAutoplayEnabled() {
+  const raw = String(process.env.SENTINELA_MISSED_MESSAGE_AUTOPLAY ?? "")
+    .trim().toLowerCase();
+  return ["1", "true", "on", "yes", "sim"].includes(raw);
+}
+function messageAutoplayConfig() {
+  const missed = missedMessageAutoplayEnabled();
+  return {
+    liveMessageAutoplay: true,
+    missedMessageAutoplay: missed,
+    autoplayMissedMessages: missed,
+    recadoAutoplay: true,
+    unreadSummary: true,
+    expiredSummary: true,
+  };
+}
 function isFullDuplexCall(call) {
   return !!call && privateCallFullDuplexEnabled() &&
     call.type === "individual" && (call.state || "active") === "active" &&
@@ -289,6 +313,7 @@ function configSnapshot(clientProtocol = null) {
   const calls = callsEnabled();
   const nearLive = nearLiveConfig();
   const privateCallRing = privateCallRingConfig();
+  const messageAutoplay = messageAutoplayConfig();
   return {
     version: VERSION,
     protocolVersion: PROTOCOL_VERSION,
@@ -316,6 +341,11 @@ function configSnapshot(clientProtocol = null) {
       // expiraram p/ autoplay sem serem ouvidas.
       recadoAoEntrar: true,
       expiredSummary: true,
+      // v1.8.0: perdido não toca sozinho; ao vivo e recado tocam.
+      missedMessageAutoplay: messageAutoplay.missedMessageAutoplay,
+      liveMessageAutoplay: true,
+      recadoAutoplay: true,
+      unreadSummary: true,
       // v1.3.0: grupo com participantes escolhidos, status ocupado,
       // call-waiting discreto, interrupção pela central (join/pull)
       // e recado ao ocupado. Ligados junto com as chamadas.
@@ -359,12 +389,14 @@ function configSnapshot(clientProtocol = null) {
       // v1.7.0 (aditivo): modo de áudio por tipo de chamada.
       privateCallFullDuplex: privateCallFullDuplexEnabled(),
       missedCallNotice: missedCallNoticeEnabled(),
+      messageAutoplay,
     },
     // Orientações para o cliente montar a tela sem regra fixa no APK.
     clientGuidance: {
       primaryAction: mode === "message" ? "record-message" : "push-to-talk",
       recordToggle: true, // um toque grava, outro para e envia
-      autoplayMessages: true, // tocar sozinho, em sequência, com bipe
+      // Só mensagem nova ao vivo (e recado) toca sozinha; perdida não.
+      autoplayMessages: true,
       beepBeforeMessage: true,
       maxDurationSec: VOICE_MAX_DURATION_SEC,
       destinations: {
@@ -379,6 +411,10 @@ function configSnapshot(clientProtocol = null) {
         expiredSummary: true,
         recadoAoEntrar: true,
         recadoAutoplay: true,
+        liveMessageAutoplay: true,
+        missedMessageAutoplay: messageAutoplay.missedMessageAutoplay,
+        autoplayMissedMessages: messageAutoplay.missedMessageAutoplay,
+        unreadSummary: true,
       },
       // Chamadas: entrar ouvindo automaticamente ao receber
       // call-started (abrir o WS de áudio e confirmar prontidão) e
@@ -478,6 +514,7 @@ function configSnapshot(clientProtocol = null) {
     // v1.7.0 (aditivo).
     privateCallFullDuplex: privateCallFullDuplexEnabled(),
     missedCallNotice: missedCallNoticeEnabled(),
+    messageAutoplay,
     voiceMessage: {
       maxBytes: voiceMaxBytes(),
       ttlMs: voiceTtlMs(),
@@ -490,6 +527,10 @@ function configSnapshot(clientProtocol = null) {
       scopes: ["general", "private", "group"],
       receipts: true,
       replay: true,
+      liveAutoplay: true,
+      missedAutoplay: messageAutoplay.missedMessageAutoplay,
+      recadoAutoplay: true,
+      unreadSummary: true,
     },
     // v1.5.0 (aditivo, mesmo objeto de capabilities/audio).
     nearLive,
@@ -714,14 +755,20 @@ function recadoHeldFor(m, identity) {
   return m.kind === "recado" && isRecipientParty(m, identity) &&
     !receiptOf(m, identity)?.playedAt && identityBusy(identity);
 }
-// Pode tocar sozinha p/ quem pediu: destinatário, não ouvida, áudio
-// disponível e (recado OU dentro da validade de autoplay). Recado
-// p/ ocupado fica represado (autoplayEligible=false enquanto busy).
+// Pode tocar sozinha a partir de fila/lista (join, pending, voltar):
+// só RECADO intencional. Mensagem normal perdida nunca entra aqui,
+// mesmo recente; ela só toca pelo evento ao vivo quando a pessoa já
+// estava online e livre (ver messageSummaryForDelivery). Se o
+// servidor religar SENTINELA_MISSED_MESSAGE_AUTOPLAY=1, volta a
+// valer a validade antiga para a normal. Recado p/ ocupado fica
+// represado (autoplayEligible=false enquanto busy).
 function autoplayEligibleFor(m, identity, now = Date.now()) {
   if (m.kind === "missed-call") return false; // aviso de texto, sem autoplay
-  return audioAvailable(m) && isRecipientParty(m, identity) &&
-    !receiptOf(m, identity)?.playedAt && !autoplayPassed(m, now) &&
-    !recadoHeldFor(m, identity);
+  if (!audioAvailable(m) || !isRecipientParty(m, identity) ||
+      receiptOf(m, identity)?.playedAt || recadoHeldFor(m, identity))
+    return false;
+  if (m.kind === "recado") return true;
+  return missedMessageAutoplayEnabled() && !autoplayPassed(m, now);
 }
 // Status do ponto de vista de quem pediu (aditivo ao status agregado).
 function myStatusFor(m, identity, now = Date.now()) {
@@ -822,6 +869,46 @@ function expiredSummaryForIdentity(identity, now = Date.now()) {
   };
 }
 
+// Resumo discreto de não ouvidas ao entrar/voltar: TODAS as normais
+// destinadas à pessoa e ainda não ouvidas (recentes e antigas), sem
+// tocar nada. Recado não entra (ele toca de propósito) e aviso de
+// não atendimento também não. É o aviso que substitui o autoplay
+// da fila perdida: a pessoa ouve manualmente na lista, se quiser.
+function unreadSummaryForIdentity(identity, now = Date.now()) {
+  const empty = { count: 0, senders: [], from: null, to: null,
+    recentCount: 0, expiredCount: 0 };
+  if (!identity) return empty;
+  sweepMessages();
+  markExpiredForIdentity(identity, now);
+  const cutoff = now - voiceRetentionMs();
+  const unread = store.listMessages().map(normalizeMessage)
+    .filter((m) => m.kind !== "recado" && m.kind !== "missed-call" &&
+      m.status !== "cancelled" && audioAvailable(m) &&
+      isRecipientParty(m, identity) &&
+      !receiptOf(m, identity)?.playedAt &&
+      Date.parse(m.createdAt) >= cutoff)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  if (!unread.length) return empty;
+  const bySender = new Map();
+  let expiredCount = 0;
+  for (const m of unread) {
+    if (autoplayPassed(m, now)) expiredCount++;
+    const key = senderKeyOf(m);
+    const entry = bySender.get(key) ||
+      { name: m.sender.name, role: m.sender.role, count: 0 };
+    entry.count++;
+    bySender.set(key, entry);
+  }
+  return {
+    count: unread.length,
+    senders: [...bySender.values()].sort((a, b) =>
+      b.count - a.count || a.name.localeCompare(b.name)),
+    from: unread[0].createdAt,
+    to: unread[unread.length - 1].createdAt,
+    recentCount: unread.length - expiredCount,
+    expiredCount,
+  };
+}
 function messageSummary(m) {
   if (!m) return null;
   const n = normalizeMessage(m);
@@ -862,6 +949,30 @@ function messageSummaryFor(m, identity) {
     myStatus: myStatusFor(n, identity),
     // v1.3.0: recado represado porque o destinatário está ocupado.
     recadoHeld: recadoHeldFor(n, identity),
+  };
+}
+// Resumo no evento de entrega. "live" = a pessoa já estava online e
+// livre quando a mensagem nasceu: toca na hora. "missed"/"notice" =
+// estava ocupada/fora: só avisa e fica na lista, sem autoplay.
+// Recado mantém autoplay próprio (exceto represado no ocupado).
+function messageSummaryForDelivery(m, identity, delivery) {
+  const n = normalizeMessage(m);
+  const summary = messageSummaryFor(n, identity);
+  const live = delivery === "live";
+  const autoplay = n.kind === "recado"
+    ? summary.autoplayEligible
+    : live && audioAvailable(n) && isRecipientParty(n, identity) &&
+      !receiptOf(n, identity)?.playedAt;
+  return {
+    ...summary,
+    autoplayEligible: autoplay,
+    delivery: live ? "live" : "missed",
+    liveDelivery: live,
+    missed: !live && n.kind !== "recado",
+    // Janela curta p/ defesa do cliente contra replay tardio do
+    // evento ao vivo depois de reconectar: passou disso, é perdida.
+    autoplayUntil: autoplay && n.kind !== "recado"
+      ? new Date(Date.now() + 2 * 60 * 1000).toISOString() : null,
   };
 }
 function messageFilePath(m) {
@@ -1032,11 +1143,11 @@ function sweepMessages() {
   }
   store.purgeMessages(now - voiceRetentionMs());
 }
-// Fila de autoplay de um usuário: geral que ele ainda não ouviu +
-// privadas para ele ainda não ouvidas, mais antigas primeiro — mas
-// normal passada da validade de autoplay NÃO entra (expirada p/ ele;
-// fica no histórico p/ ouvir manualmente). Recado entra sempre,
-// mesmo antigo, até ser ouvido (ordem de criação).
+// Fila de autoplay ao entrar/voltar: SÓ recados intencionais ainda
+// não ouvidos, mais antigos primeiro. Mensagem normal perdida não
+// entra nunca (mesmo recente): fica no histórico/lista p/ ouvir
+// manualmente e aparece no unreadSummary. A única exceção é o
+// servidor religar SENTINELA_MISSED_MESSAGE_AUTOPLAY=1.
 function pendingMessagesForIdentity(identity) {
   if (!identity) return [];
   sweepMessages();
@@ -1220,15 +1331,20 @@ function createNearLiveMessage(session, pcm) {
     heardNearLive: [...session.heardKeys.values()].map((w) => w.name),
     durationSec, createdAt: now.toISOString(),
   });
-  // Evento normal de mensagem pendente p/ destinatários online
-  // (inclusive quem ouviu os pedaços: o cliente suprime o autoplay
-  // duplicado pelo messageId/nearLiveTxId; quem não declarou a
-  // capacidade ou estava offline recebe como mensagem comum).
-  const onlineTargets = onlineRecipientIds(message);
-  if (onlineTargets.length)
+  // Evento da mensagem final p/ destinatários online. Quem estava
+  // online e livre ouve na hora (se já ouviu os pedaços, o cliente
+  // suprime o duplicado pelo messageId/nearLiveTxId). Quem estava
+  // ocupado em chamada NÃO ouve depois: é áudio perdido, só aviso
+  // e lista manual. Offline nem recebe evento; ao entrar, só resumo.
+  for (const targetId of onlineRecipientIds(message)) {
+    const identity = identityOf(targetId);
+    // Livre recebe "live" mesmo se ouviu pedaços: cliente suprime
+    // se completou; se o quase ao vivo falhou no meio, a final toca.
+    const delivery = !userCall.has(targetId) ? "live" : "missed";
     pushEvent("voice-message-pending",
-      { message: messageSummaryFor(message, identityOf(onlineTargets[0])) },
-      { to: onlineTargets });
+      { message: messageSummaryForDelivery(message, identity, delivery) },
+      { to: targetId });
+  }
   pushMessageStatus(message);
   const senderIdentity = identityOf(session.sender.id) || {
     id: session.sender.id, name: session.sender.name,
@@ -1671,16 +1787,20 @@ function interruptionEntry(byId, targetId, fromCallId, toCallId, mode) {
   };
 }
 
-// Ao sair/encerrar chamada: entrega pendentes/recados represados a
-// quem ficou livre (evento voice-messages-pending), se houver.
+// Ao sair/encerrar chamada: recado represado toca (foi deixado de
+// propósito); mensagem normal que chegou durante a chamada é áudio
+// perdido e NÃO toca — só o resumo discreto de não ouvidas.
 function deliverPendingAfterCall(userIds) {
   for (const userId of [...new Set(userIds || [])]) {
     if (!presence.has(userId) || userCall.has(userId)) continue;
     const identity = identityOf(userId);
     const pending = pendingMessagesForIdentity(identity);
-    if (pending.length)
+    const unreadSummary = unreadSummaryForIdentity(identity);
+    if (pending.length || unreadSummary.count)
       pushEvent("voice-messages-pending",
-        { messages: pending, expiredSummary: expiredSummaryForIdentity(identity) },
+        { messages: pending,
+          expiredSummary: expiredSummaryForIdentity(identity),
+          unreadSummary },
         { to: userId });
   }
 }
@@ -2506,17 +2626,17 @@ const server = http.createServer(async (req, res) => {
     const myCallAfterReplace = currentCallOf(id);
     if (replacedIds.length && myCallAfterReplace)
       pushCallEvent("call-updated", myCallAfterReplace);
-    // Mensagens aguardando este usuário (geral não ouvida + privadas
-    // para ele; vale também para a central): o cliente toca em
-    // sequência automaticamente, sem interação (ver docs/API.md).
-    // Normal velha não entra na fila: vira expiredSummary (resumo
-    // discreto); recado antigo entra na fila normalmente.
+    // Ao entrar: só recado intencional toca sozinho. Áudio normal
+    // perdido enquanto estava fora NÃO toca, mesmo recente: fica na
+    // lista p/ ouvir manualmente, com unreadSummary discreto.
     const myIdentity = identityOf(id);
     const pendingMessages = pendingMessagesForIdentity(myIdentity);
     const expiredSummary = expiredSummaryForIdentity(myIdentity);
-    if (pendingMessages.length || expiredSummary.count)
+    const unreadSummary = unreadSummaryForIdentity(myIdentity);
+    if (pendingMessages.length || expiredSummary.count || unreadSummary.count)
       pushEvent("voice-messages-pending",
-        { messages: pendingMessages, expiredSummary }, { to: id });
+        { messages: pendingMessages, expiredSummary, unreadSummary },
+        { to: id });
     return send(res, 200, {
       user,
       token,
@@ -2529,6 +2649,7 @@ const server = http.createServer(async (req, res) => {
         ? ringPayload(currentCallOf(id)) : null,
       pendingMessages,
       expiredSummary,
+      unreadSummary,
       cursor: seq,
       // Snapshot do contrato (mesmo conteúdo do GET /config, com a
       // negociação da versão de protocolo que o cliente mandou).
@@ -2608,7 +2729,8 @@ const server = http.createServer(async (req, res) => {
       communicationMode: communicationMode(),
       config: configSnapshot(clientProtocolVersion(req, url)),
       pendingMessages: pendingMessagesForIdentity(identityOf(me)),
-      expiredSummary: expiredSummaryForIdentity(identityOf(me)) })}\n\n`);
+      expiredSummary: expiredSummaryForIdentity(identityOf(me)),
+      unreadSummary: unreadSummaryForIdentity(identityOf(me)) })}\n\n`);
     const ping = setInterval(() => res.write(": ping\n\n"), 25000);
     req.on("close", () => { clearInterval(ping); presence.get(me)?.sse.delete(res); });
     return;
@@ -3284,10 +3406,11 @@ const server = http.createServer(async (req, res) => {
         createdAt: now.toISOString(), expiresAt: message.expiresAt,
       });
     const summary = messageSummaryFor(message, meIdentity);
-    // Destinatários online avisados na hora para tocar sozinho; quem
-    // está offline (ou entrar depois, no geral) pega na fila do join.
-    // Resumo do ponto de vista do destinatário (kind/recado/myStatus/
-    // autoplayEligible); p/ geral recém-criada vale p/ todos.
+    // Destinatário online e livre ouve na hora (entrega "live").
+    // Online ocupado recebe só aviso sem autoplay: ao sair da
+    // chamada é áudio perdido, ouve manualmente na lista. Offline
+    // não recebe evento e, ao entrar, só vê o resumo de não ouvidas.
+    // Recado p/ ocupado continua represado e toca ao sair/entrar.
     const onlineTargets = onlineRecipientIds(message)
       .filter((id) => !wantsRecado || !userCall.has(id));
     if (wantsRecado && recipientNormalized)
@@ -3295,10 +3418,14 @@ const server = http.createServer(async (req, res) => {
         role: recipientRole, normalized: recipientNormalized,
         key: identityKey(recipientRole, recipientNormalized),
       });
-    if (onlineTargets.length)
+    for (const targetId of onlineTargets) {
+      const delivery = wantsRecado || !userCall.has(targetId)
+        ? "live" : "missed";
       pushEvent("voice-message-pending",
-        { message: messageSummaryFor(message, identityOf(onlineTargets[0])) },
-        { to: onlineTargets });
+        { message: messageSummaryForDelivery(
+            message, identityOf(targetId), delivery) },
+        { to: targetId });
+    }
     pushMessageStatus(message);
     return send(res, 201, { message: summary });
   }
@@ -3314,13 +3441,14 @@ const server = http.createServer(async (req, res) => {
     })) });
   }
 
-  // Pendentes do próprio usuário: fila de autoplay (geral/privadas
-  // não ouvidas dentro da validade + recados, mais antigas primeiro)
-  // e o resumo das normais expiradas p/ ele sem ouvir.
+  // Pendentes do próprio usuário: fila de autoplay só com recados
+  // intencionais; normais perdidas não tocam e vêm só nos resumos
+  // discreto de não ouvidas/expiradas p/ ouvir manualmente na lista.
   if (route === "GET /api/v1/messages/pending")
     return send(res, 200, {
       messages: pendingMessagesForIdentity(identityOf(me)),
       expiredSummary: expiredSummaryForIdentity(identityOf(me)),
+      unreadSummary: unreadSummaryForIdentity(identityOf(me)),
     });
 
   // Mensagens recentes / histórico-auditoria.
@@ -3405,6 +3533,7 @@ const server = http.createServer(async (req, res) => {
       messages: page.map((m) => messageSummaryFor(m, identity)),
       total: all.length,
       expiredSummary: expiredSummaryForIdentity(identity),
+      unreadSummary: unreadSummaryForIdentity(identity),
     });
   }
 

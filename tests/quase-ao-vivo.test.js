@@ -208,7 +208,7 @@ async function cleanup(pairs) {
 
 test("config: nearLive aditivo no protocolo 2, env manda chunk/buffer e desliga", async () => {
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.7.0");
+  assert.equal(config.version, "1.8.0");
   assert.equal(config.protocolVersion, 2);
   assert.equal(config.features.nearLive, true);
   assert.equal(config.features.groupMessages, true);
@@ -308,9 +308,11 @@ test("geral: pedaços em ordem c/ ack, vira mensagem; sem capacidade não recebe
   assert.equal(receiptB.playedAt, null);
   assert.equal(msg.receipts.some((r) => r.name === "App Antigo"), false);
 
-  // App antigo recebe a mensagem final na fila, como sempre.
+  // App antigo online recebe a final ao vivo por evento; fila
+  // pending não traz normal (só recado), resumo mostra não ouvida.
   const pendingC = (await call("/messages/pending", { token: c.token })).json;
-  assert.ok(pendingC.messages.some((m) => m.id === messageId));
+  assert.ok(!pendingC.messages.some((m) => m.id === messageId));
+  assert.ok(pendingC.unreadSummary.count >= 1);
 
   // Áudio final = WAV com os pedaços na ordem.
   const audioRes = await fetch(`${base}/messages/${messageId}/audio`,
@@ -396,7 +398,7 @@ test("request: reenvio só p/ destinatário; terceiro não recebe nada", async (
     { token: terceiro.token });
   assert.equal(getT.status, 403);
   const pendingB = (await call("/messages/pending", { token: b.token })).json;
-  assert.ok(pendingB.messages.some((m) => m.id === ended.data.messageId));
+  assert.ok(!pendingB.messages.some((m) => m.id === ended.data.messageId));
   await cleanup([[op, wop], [b, wb], [terceiro, wt]]);
 });
 
@@ -473,7 +475,7 @@ test("grupo selecionado: só escolhidos ouvem e veem; offline é recusado", asyn
     ["Selecionado Dois", "Selecionado Um"]);
   for (const u of [b, c]) {
     const pending = (await call("/messages/pending", { token: u.token })).json;
-    assert.ok(pending.messages.some((m) => m.id === ended.data.messageId));
+    assert.ok(!pending.messages.some((m) => m.id === ended.data.messageId));
   }
   const pendingD = (await call("/messages/pending", { token: d.token })).json;
   assert.equal(pendingD.messages.some((m) => m.id === ended.data.messageId), false);

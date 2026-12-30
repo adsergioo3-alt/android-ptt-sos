@@ -58,7 +58,7 @@ test("destino: geral, central ou colaborador; durationSec no envio", () => {
 });
 
 test("autoplay em sequência com bipe, confirmação e replay pela lista", () => {
-  assert.match(app, /function enqueueVoiceMessages\(messages\)/);
+  assert.match(app, /function enqueueVoiceMessages\(messages, \{ source = "pending" \} = \{\}\)/);
   assert.match(app, /beep\(\);\n  try \{\n    const r = await fetch\(`\/api\/v1\/messages\/\$\{message\.id\}\/audio`/);
   assert.match(app, /post\(`\/api\/v1\/messages\/\$\{message\.id\}\/played`\)/);
   assert.match(app, /async function replayMessage\(m\)/);

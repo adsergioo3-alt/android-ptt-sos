@@ -1,4 +1,4 @@
-# API do Sentinela XP (v1) — servidor v1.7.0
+# API do Sentinela XP (v1) — servidor v1.8.0
 
 Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 
@@ -6,8 +6,9 @@ Qualquer plataforma (web, Android, iOS, desktop, outro servidor) cria um
 cliente de rádio usando só estas APIs. O servidor cuida de: entrada na
 sala, presença/status, **mensagens de voz gravadas** (geral e privado
 central↔colaborador, online ou offline, com receipts por destinatário;
-mensagem normal atrasada não toca sozinha — vira resumo de expiradas —
-e a central pode deixar **recado ao entrar** que toca mesmo dias depois;
+mensagem normal perdida (offline/fora/ocupado) não toca sozinha ao
+voltar, mesmo recente — vira resumo de não ouvidas e lista manual — e
+a central pode deixar **recado ao entrar** que toca mesmo dias depois;
 qualquer um deixa **recado ao ocupado**, represado até sair da chamada),
 **chamadas em grupo selecionável e individual** (em qualquer modo,
 inclusive sem central; vários grupos simultâneos, status ocupado,
@@ -778,6 +779,36 @@ headset, que só chama o endpoint de aceitar).
   do cliente Android chamar `/accept` (não implementado aqui).
   **Nada publicado:** validar em aparelho real antes de subir.
 
+## Áudio perdido não toca sozinho (v1.8.0)
+
+Regra padrão, mandada pelo servidor no `/config`
+(`features.missedMessageAutoplay:false`,
+`clientGuidance.messages.missedMessageAutoplay:false` e objeto
+`messageAutoplay`): mensagem normal que chegou enquanto a pessoa
+estava offline, fora da sala ou ocupada em chamada **nunca** toca
+automática ao entrar/voltar, independente de ser recente. Ela fica
+na lista/histórico para ouvir manualmente e aparece no resumo
+discreto `unreadSummary` (`count`, `senders`, `from`, `to`,
+`recentCount`, `expiredCount`) no `/join`, no evento `connected`,
+em `voice-messages-pending`, em `GET /messages/pending` e em
+`GET /messages`. `expiredSummary` continua existindo para as
+antigas sem ouvir.
+
+Quem já está online e livre continua ouvindo na hora: o evento
+`voice-message-pending` dessa entrega traz `delivery:"live"`,
+`liveDelivery:true`, `autoplayEligible:true` e `autoplayUntil`
+(janela curta contra replay tardio). Para ocupado, o mesmo evento
+traz `delivery:"missed"`, `missed:true` e
+`autoplayEligible:false`. `pendingMessages`/`GET /messages/pending`
+só trazem **recados intencionais** na fila de autoplay.
+
+**Exceção:** recado da central para quando entrar — e recado ao
+ocupado — continua tocando automático ao entrar/sair da chamada,
+porque foi deixado de propósito para isso.
+
+`SENTINELA_MISSED_MESSAGE_AUTOPLAY=1` restaura o comportamento
+antigo de fila pending dentro da validade de autoplay.
+
 ## Ligação full-duplex e aviso de não atendimento (v1.7.0)
 
 - **Config aditiva:** `features.privateCallFullDuplex`,
@@ -1393,6 +1424,7 @@ curl http://localhost:3000/api/v1/calls/current -H 'Authorization: Bearer TOKEN'
 | `SENTINELA_PRIVATE_CALL_RING` | toque da privada: ligado por padrão; `0` volta a entrar direto |
 | `SENTINELA_PRIVATE_CALL_FULL_DUPLEX` | individual de 2 pessoas com microfone aberto dos dois lados (v1.7.0; padrão ligado, `0` volta ao PTT) |
 | `SENTINELA_MISSED_CALL_NOTICE` | aviso automático de não atendimento (v1.7.0; padrão ligado, `0` desliga) |
+| `SENTINELA_MISSED_MESSAGE_AUTOPLAY` | autoplay de áudio normal perdido ao voltar (v1.8.0; padrão desligado — perdido não toca; `1` restaura a fila antiga; recado sempre toca) |
 | `VOICE_MESSAGE_MAX_BYTES` | tamanho máximo da mensagem (padrão 2097152 = 2 MB) |
 | `VOICE_MESSAGE_TTL_MS` | validade do áudio da normal p/ ouvir/replay antes de expirar (padrão 86400000 = 24 h) |
 | `VOICE_MESSAGE_AUTOPLAY_TTL_MS` | validade de autoplay da normal: passou sem ouvir, não toca sozinha p/ aquele destinatário (padrão 7200000 = 2 h; recado não tem essa validade) |

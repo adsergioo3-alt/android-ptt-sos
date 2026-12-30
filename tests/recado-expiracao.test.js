@@ -56,7 +56,7 @@ const auditEntries = () => fs.readFileSync(path.join(dataDir, "audit.jsonl"), "u
 test("config expõe recado/expiredSummary/autoplay (padrão 2h) e resumo vazio", async () => {
   delete process.env.VOICE_MESSAGE_AUTOPLAY_TTL_MS;
   const config = (await call("/config")).json;
-  assert.equal(config.version, "1.7.0");
+  assert.equal(config.version, "1.8.0");
   assert.equal(config.protocolVersion, 2);
   assert.equal(config.features.recadoAoEntrar, true);
   assert.equal(config.features.expiredSummary, true);
@@ -65,7 +65,11 @@ test("config expõe recado/expiredSummary/autoplay (padrão 2h) e resumo vazio",
   assert.deepEqual(config.clientGuidance.messages, {
     autoplayTtlMs: 7200000, expiredSummary: true,
     recadoAoEntrar: true, recadoAutoplay: true,
+    liveMessageAutoplay: true, missedMessageAutoplay: false,
+    autoplayMissedMessages: false, unreadSummary: true,
   });
+  assert.equal(config.features.missedMessageAutoplay, false);
+  assert.equal(config.messageAutoplay.missedMessageAutoplay, false);
   process.env.VOICE_MESSAGE_AUTOPLAY_TTL_MS = "600";
 
   const ana = await join("Ana Resumo Vazio");

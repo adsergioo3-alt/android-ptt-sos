@@ -95,16 +95,17 @@ test("mensagem de voz: offline recebe ao entrar, terceiro não acessa, status at
   assert.equal(statusList.json.messages.find((m) => m.id === msg.id).status, "pending");
 
   // Destinatária entra (nome com caixa/espaços diferentes = mesmo nome):
-  // já recebe as pendentes na resposta do join e no evento.
+  // áudio perdido NÃO entra na fila de autoplay; só resumo manual.
   const maria = (await call("/join", { method: "POST",
     body: { name: "maria  silva", pin: "1234" } })).json;
-  assert.equal(maria.pendingMessages.length, 1);
-  assert.equal(maria.pendingMessages[0].id, msg.id);
+  assert.equal(maria.pendingMessages.length, 0);
+  assert.equal(maria.unreadSummary.count, 1);
   const evMaria = await poll(maria, maria.cursor - 1);
   assert.ok(evMaria.json.events.some((e) => e.type === "voice-messages-pending"));
 
   const pending = await call("/messages/pending", { token: maria.token });
-  assert.equal(pending.json.messages.length, 1);
+  assert.equal(pending.json.messages.length, 0);
+  assert.equal(pending.json.unreadSummary.count, 1);
 
   // Baixar marca entregue; central é avisada por evento.
   const download = await fetch(`${base}/messages/${msg.id}/audio`,

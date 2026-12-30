@@ -1,4 +1,4 @@
-// Cliente web Sentinela XP v1.7.0: sala simples e tela exclusiva de Chamadas;
+// Cliente web Sentinela XP v1.8.0: sala simples e tela exclusiva de Chamadas;
 // única simples p/ painel estreito — estado em palavra simples
 // (Livre/Gravando/Chamando/Ocupado), FALAR retangular no topo, no
 // máximo 3 ações secundárias (Chamar grupo, Participantes e, p/ a
@@ -32,9 +32,10 @@
 // MediaRecorder de sempre. O canal de áudio abre no modo message
 // p/ ouvir os pedaços. Layout igual: botão retangular no topo.
 //
-// Mensagem atrasada x recado: normal velha não toca sozinha (o
-// servidor filtra a fila; aqui o resumo discreto de expiradas e a
-// marca na lista, ouvível manualmente). Recado ao entrar (central)
+// Áudio perdido x recado (v1.8.0): mensagem normal que chegou com a
+// pessoa offline/fora/ocupada NUNCA toca ao voltar, mesmo recente;
+// fica na lista manual com resumo discreto de não ouvidas. Quem já
+// estava online e livre ouve a nova na hora. Recado ao entrar (central)
 // e recado ao ocupado (qualquer um p/ pessoa ocupada nomeada,
 // represado até sair da chamada) vão com recado=1 no próximo envio.
 //
@@ -109,6 +110,7 @@ let privateSpeaker = null;
 let config = {};
 let messageRecording = false; // gravando mensagem (botão principal no modo message)
 let recadoTarget = null;      // { name } — próximo envio da central é recado ao entrar
+let roomEnteredAt = 0; // defesa: normal anterior à entrada é perdida
 let lastSeq = 0;          // último evento SSE aplicado (dedupe do replay)
 let eventsSource = null;
 
@@ -1341,6 +1343,7 @@ function showCall(call, { incoming = false } = {}) {
   setParticipantsOpen(false);
   syncLegacyPrivateAlias();
   if (isNew) {
+    dropQueuedNormalMessages("chamada iniciada");
     if (nearLiveTx) cancelNearLiveRecording("chamada iniciada");
     abandonNearLiveRx("chamada iniciada");
     if (recorder?.state === "recording") cancelRecording();
@@ -1395,8 +1398,8 @@ function hideCall(reason) {
   if (!interrupted) beep([660]);
   renderCallPanel();
   renderUsers();
-  // Recado represado/pendentes tocam ao sair — menos quando está
-  // sendo puxado p/ outra chamada (continua ocupado).
+  // Só recado represado toca ao sair. Normal que chegou durante a
+  // chamada é perdida: resumo/lista manual, sem autoplay.
   if (!interrupted) { stopHandsFree("chamada encerrada"); playVoiceQueue(); }
 }
 
@@ -1571,8 +1574,24 @@ $("recadoModeCancelBtn").onclick = () => {
   clearRecadoMode();
   setRecordStatus("Recado cancelado. Próximo envio é mensagem normal.");
 };
-// Resumo discreto: normais que expiraram p/ autoplay sem ouvir.
-// Não tocam sozinhas; dá p/ ouvir manualmente na lista de recentes.
+function missedMessageAutoplayEnabled() {
+  return config?.features?.missedMessageAutoplay === true ||
+    config?.clientGuidance?.messages?.missedMessageAutoplay === true ||
+    config?.messageAutoplay?.missedMessageAutoplay === true;
+}
+// Resumo discreto de não ouvidas (recentes e antigas). Não tocam
+// sozinhas; dá p/ ouvir manualmente na lista de recentes.
+function showUnreadSummary(summary) {
+  const el = $("expiredSummary");
+  if (!summary || !summary.count) { el.hidden = true; return; }
+  const senders = (summary.senders || [])
+    .map((x) => x.count > 1 ? `${x.name} (${x.count})` : x.name).join(", ");
+  el.textContent = `${summary.count} mensagem(ns) sem ouvir` +
+    (senders ? ` (de ${senders})` : "") +
+    ". Não tocam sozinhas; toque em Ouvir na lista, se quiser.";
+  el.hidden = false;
+}
+// Compatibilidade: servidor antigo só manda expiredSummary.
 function showExpiredSummary(summary) {
   const el = $("expiredSummary");
   if (!summary || !summary.count) { el.hidden = true; return; }
@@ -1588,7 +1607,7 @@ function showExpiredSummary(summary) {
     ". Toque em Ouvir na lista, se quiser.";
   el.hidden = false;
 }
-function enqueueVoiceMessages(messages) {
+function enqueueVoiceMessages(messages, { source = "pending" } = {}) {
   for (const m of messages || []) {
     if (m.kind === "missed-call" || m.system) continue; // aviso de texto
     if (voiceSeen.has(m.id)) continue;
@@ -1602,11 +1621,29 @@ function enqueueVoiceMessages(messages) {
       logInfo("Mensagem já ouvida quase ao vivo; autoplay duplicado suprimido.");
       continue;
     }
-    // Fila velha já vem filtrada do servidor; defesa extra: normal
-    // expirada p/ autoplay nunca toca sozinha (recado sempre toca).
-    if (m.autoplayEligible === false) {
+    // Defesa v1.8.0: recado intencional toca ao entrar/sair da
+    // chamada. Normal perdida nunca toca ao voltar: só entra se foi
+    // entrega ao vivo p/ quem já estava online e livre, dentro da
+    // janela curta do servidor e criada depois da entrada na sala.
+    const isRecado = m.recado || m.kind === "recado";
+    if (!isRecado && !missedMessageAutoplayEnabled()) {
+      const createdAt = Date.parse(m.createdAt || "");
+      const autoplayUntil = Date.parse(m.autoplayUntil || "");
+      const live = source === "live" &&
+        (m.delivery === "live" || m.liveDelivery === true) &&
+        m.autoplayEligible === true && !currentCall &&
+        !outgoingRing && !incomingRing &&
+        (!Number.isFinite(createdAt) || !roomEnteredAt ||
+          createdAt >= roomEnteredAt - 5000) &&
+        (!Number.isFinite(autoplayUntil) || Date.now() <= autoplayUntil);
+      if (!live) {
+        logInfo(`Mensagem ${messageScopeLabel(m)} de ${m.sender?.name || "?"} ` +
+          "perdida/sem autoplay; não toca sozinha (ouça na lista).");
+        continue;
+      }
+    } else if (m.autoplayEligible === false) {
       logInfo(`Mensagem ${messageScopeLabel(m)} de ${m.sender?.name || "?"} ` +
-        "expirada p/ autoplay; não toca sozinha (ouça na lista).");
+        "sem autoplay; não toca sozinha (ouça na lista).");
       continue;
     }
     voiceQueue.push(m);
@@ -1615,6 +1652,21 @@ function enqueueVoiceMessages(messages) {
   if (voiceQueue.length) playVoiceQueue();
 }
 
+// Ao entrar em chamada, normal ainda na fila vira perdida e sai do
+// autoplay (não toca ao sair). Recado fica represado p/ depois.
+function dropQueuedNormalMessages(reason) {
+  let dropped = 0;
+  for (let i = voiceQueue.length - 1; i >= 0; i--) {
+    const m = voiceQueue[i];
+    if (!(m.recado || m.kind === "recado")) {
+      voiceQueue.splice(i, 1);
+      dropped++;
+    }
+  }
+  if (dropped)
+    logInfo(`${dropped} mensagem(ns) normal(is) fora do autoplay ` +
+      `(${reason}); ouvir manualmente na lista.`);
+}
 async function playVoiceQueue() {
   // Quase ao vivo tocando tem prioridade; a fila espera ele acabar.
   if (voicePlaying || currentCall || outgoingRing || incomingRing ||
@@ -1704,8 +1756,10 @@ async function replayMessage(m) {
 // Central vê todas; colaborador, só as dele (o servidor filtra).
 async function refreshMessageList() {
   if (!me) return;
-  const { messages, expiredSummary } = await get("/api/v1/messages?limit=30");
-  if (expiredSummary) showExpiredSummary(expiredSummary);
+  const { messages, expiredSummary, unreadSummary } =
+    await get("/api/v1/messages?limit=30");
+  if (unreadSummary) showUnreadSummary(unreadSummary);
+  else if (expiredSummary) showExpiredSummary(expiredSummary);
   const ul = $("messageList");
   ul.innerHTML = "";
   for (const m of messages || []) {
@@ -2376,7 +2430,9 @@ function tickNearLiveRx(rx) {
       if (messageId)
         enqueueVoiceMessages([{ id: messageId, scope,
           sender: { name: from }, autoplayEligible: true,
-          nearLiveTxId: txId }]);
+          delivery: "live", liveDelivery: true,
+          createdAt: new Date().toISOString(),
+          nearLiveTxId: txId }], { source: "live" });
     }
     return;
   }
@@ -2675,12 +2731,14 @@ function connectEvents() {
       refreshMessageList();
     }
     if (ev.type === "voice-message-pending") {
-      enqueueVoiceMessages([ev.message]);
+      enqueueVoiceMessages([ev.message], { source: "live" });
       refreshMessageList();
     }
     if (ev.type === "voice-messages-pending") {
-      if (ev.expiredSummary) showExpiredSummary(ev.expiredSummary);
-      enqueueVoiceMessages(ev.messages);
+      if (ev.unreadSummary) showUnreadSummary(ev.unreadSummary);
+      else if (ev.expiredSummary) showExpiredSummary(ev.expiredSummary);
+      enqueueVoiceMessages(ev.messages); // pendente: só recado toca
+      refreshMessageList();
     }
     if (ev.type === "voice-message-cancelled") {
       logInfo("Mensagem de voz cancelada pelo remetente/central; fora da fila.");
@@ -2710,8 +2768,9 @@ function connectEvents() {
         hideCall("ended");
       else if (!ev.call && (outgoingRing || incomingRing))
         clearRingState();
-      if (ev.expiredSummary) showExpiredSummary(ev.expiredSummary);
-      enqueueVoiceMessages(ev.pendingMessages);
+      if (ev.unreadSummary) showUnreadSummary(ev.unreadSummary);
+      else if (ev.expiredSummary) showExpiredSummary(ev.expiredSummary);
+      enqueueVoiceMessages(ev.pendingMessages); // reconexão: só recado
       refreshMessageList();
     }
     if (ev.type === "voice-message-status") {
@@ -2725,6 +2784,7 @@ function connectEvents() {
 
 // Monta a sessão após join (ou reentrada): presença, SSE e áudio.
 function setupSession(joined) {
+  roomEnteredAt = Date.now();
   if (joined.config) config = joined.config;
   me = { userId: joined.user.id, name: joined.user.name, role: joined.user.role, token: joined.token };
   users.clear();
@@ -2755,7 +2815,7 @@ function setupSession(joined) {
   hideCallNotice();
   setParticipantsOpen(false);
   applyModeUi();
-  setStatus("Toque em FALAR para gravar. Mensagens tocam sozinhas.");
+  setStatus("Toque em FALAR para gravar. Mensagem nova toca na hora; perdida fica na lista.");
   $("pttBtn").disabled = false;
   updatePttUi(false);
   renderUsers();
@@ -2770,8 +2830,9 @@ function setupSession(joined) {
     $("auditBtn").hidden = false;
     refreshKnownNames();
   }
-  showExpiredSummary(joined.expiredSummary); // resumo discreto, sem tocar fila velha
-  enqueueVoiceMessages(joined.pendingMessages); // ouve ao entrar, sem tocar
+  if (joined.unreadSummary) showUnreadSummary(joined.unreadSummary);
+  else showExpiredSummary(joined.expiredSummary);
+  enqueueVoiceMessages(joined.pendingMessages); // ao entrar: só recado toca
   refreshMessageList();
 }
 
